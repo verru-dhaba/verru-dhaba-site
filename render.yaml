@@ -2,7 +2,7 @@ services:
   - type: web
     name: verru-dhaba
     runtime: node
-    plan: starter            # a persistent disk needs a paid plan; free plan loses data on restart
+    plan: free      # a persistent disk needs a paid plan; free plan loses data on restart
     buildCommand: npm install
     startCommand: npm start
     healthCheckPath: /api/config
