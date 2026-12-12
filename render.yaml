@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: verru-dhaba
+    runtime: node
+    plan: starter            # a persistent disk needs a paid plan; free plan loses data on restart
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/config
+    disk:
+      name: dhaba-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: DATA_DIR
+        value: /var/data
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: WHATSAPP_NUMBER
+        value: "919019934781"
+      - key: REQUIRE_CUSTOMER_LOGIN
+        value: "false"
+      - key: ADMIN_USER
+        value: admin
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_PASSWORD
+        sync: false          # Render asks you to type this when you create the service

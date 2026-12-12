@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#1c1210" />
+  <title>Log in · Verru Dhaba</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&family=Rye&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+  <script src="localapi.js"></script>
+</head>
+<body>
+  <div class="spices" aria-hidden="true"></div>
+  <main class="page">
+    <h1 class="logo">Verru Dhaba</h1>
+
+    <section class="panel rise">
+      <div class="seg three" role="tablist">
+        <button type="button" id="tabOtp" class="on" role="tab">OTP login</button>
+        <button type="button" id="tabLogin" role="tab">Password</button>
+        <button type="button" id="tabSignup" role="tab">Sign up</button>
+      </div>
+
+      <!-- OTP login -->
+      <form id="otpForm" novalidate>
+        <div id="otpStep1">
+          <label class="field">
+            <span>Mobile number</span>
+            <input id="otpPhone" autocomplete="tel" inputmode="numeric" maxlength="14" placeholder="10-digit mobile number" />
+          </label>
+          <label class="field">
+            <span>Your name (only needed the first time)</span>
+            <input id="otpName" autocomplete="name" maxlength="60" placeholder="e.g. Ravi Kumar" />
+          </label>
+          <p class="err" id="otpErr1" role="alert"></p>
+          <button class="btn" id="otpSend" type="submit">Send OTP</button>
+        </div>
+        <div id="otpStep2" hidden>
+          <p class="otp-sent">Code sent to <b id="otpTo"></b> <button type="button" class="link" id="otpChange">Change</button></p>
+          <div class="test-banner" id="testBanner" hidden>
+            🧪 Test mode: your code is <b id="testCode"></b>
+            <small>Real SMS starts once the owner adds an SMS provider (see README).</small>
+          </div>
+          <label class="field">
+            <span>Enter the 6-digit code</span>
+            <input id="otpCode" class="otp-input" autocomplete="one-time-code" inputmode="numeric" maxlength="6" placeholder="••••••" />
+          </label>
+          <p class="err" id="otpErr2" role="alert"></p>
+          <button class="btn" id="otpVerify" type="submit">Verify &amp; log in</button>
+          <button class="btn ghost" id="otpResend" type="button" disabled style="margin-top:10px">Resend code</button>
+        </div>
+      </form>
+
+      <!-- password login / signup -->
+      <form id="form" novalidate hidden>
+        <label class="field" id="nameField" hidden>
+          <span>Your name</span>
+          <input id="name" autocomplete="name" maxlength="60" placeholder="e.g. Ravi Kumar" />
+        </label>
+        <label class="field">
+          <span id="idLabel">Mobile number or admin username</span>
+          <input id="identifier" autocomplete="username" inputmode="text" placeholder="10-digit mobile number" />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="password" type="password" autocomplete="current-password" placeholder="At least 6 characters" />
+        </label>
+        <p class="err" id="err" role="alert"></p>
+        <button class="btn" id="submit" type="submit">Log in</button>
+      </form>
+
+      <a class="guest" id="guest" href="index.html">Continue without logging in</a>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const $ = (id) => document.getElementById(id);
+      const q = new URLSearchParams(location.search);
+      // only allow same-site paths as the redirect target
+      let next = q.get("next") || "index.html";
+      if (!/^[A-Za-z0-9_\-./?=&%]+$/.test(next) || next.indexOf("//") === 0 || next.indexOf("..") >= 0) next = "index.html";
+      $("guest").href = /admin\.html/.test(next) ? "index.html" : next;
+
+      const post = async (url, body) => {
+        const r = await fetch(url, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.error || "Something went wrong");
+        return d;
+      };
+      const shake = (el) => { el.classList.remove("shake"); void el.offsetWidth; el.classList.add("shake"); };
+      const done = (user) => {
+        document.querySelector(".panel").classList.add("success");
+        setTimeout(() => { location.href = user.role === "admin" ? "admin.html" : next; }, 450);
+      };
+
+      // ---- tabs
+      let mode = "otp";
+      function setMode(m) {
+        mode = m;
+        $("tabOtp").classList.toggle("on", m === "otp");
+        $("tabLogin").classList.toggle("on", m === "login");
+        $("tabSignup").classList.toggle("on", m === "signup");
+        $("otpForm").hidden = m !== "otp";
+        $("form").hidden = m === "otp";
+        $("nameField").hidden = m !== "signup";
+        $("idLabel").textContent = m === "signup" ? "Mobile number" : "Mobile number or admin username";
+        $("submit").textContent = m === "signup" ? "Create account" : "Log in";
+        $("password").autocomplete = m === "signup" ? "new-password" : "current-password";
+        $("err").textContent = "";
+      }
+      $("tabOtp").onclick = () => setMode("otp");
+      $("tabLogin").onclick = () => setMode("login");
+      $("tabSignup").onclick = () => setMode("signup");
+      if (q.get("mode") === "signup") setMode("signup");
+      if (q.get("mode") === "password" || q.get("admin")) setMode("login");
+
+      // already logged in? go straight through
+      fetch("/api/auth/me", { credentials: "same-origin" }).then((r) => r.json()).then((d) => {
+        if (d.user) location.replace(d.user.role === "admin" ? "admin.html" : next);
+      }).catch(() => {});
+
+      // ---- OTP flow
+      let timer = null;
+      function countdown(sec) {
+        clearInterval(timer);
+        const b = $("otpResend");
+        b.disabled = true;
+        const tick = () => { b.textContent = sec > 0 ? "Resend code in " + sec + "s" : "Resend code"; if (sec <= 0) { b.disabled = false; clearInterval(timer); } sec--; };
+        tick(); timer = setInterval(tick, 1000);
+      }
+      async function sendOtp() {
+        const phone = $("otpPhone").value;
+        $("otpErr1").textContent = ""; $("otpErr2").textContent = "";
+        const btn = $("otpSend"); btn.disabled = true;
+        try {
+          const d = await post("/api/auth/otp/send", { phone });
+          $("otpStep1").hidden = true; $("otpStep2").hidden = false;
+          $("otpTo").textContent = "+91 " + phone.replace(/\D/g, "").slice(-10);
+          if (d.testCode) { $("testCode").textContent = d.testCode; $("testBanner").hidden = false; $("otpCode").value = d.testCode; }
+          else { $("testBanner").hidden = true; $("otpCode").value = ""; }
+          countdown(d.resendIn || 30);
+          setTimeout(() => $("otpCode").focus(), 50);
+        } catch (e) { $("otpErr1").textContent = e.message; $("otpErr2").textContent = e.message; shake($("otpPhone")); }
+        btn.disabled = false;
+      }
+      $("otpChange").onclick = () => { $("otpStep2").hidden = true; $("otpStep1").hidden = false; $("otpErr2").textContent = ""; };
+      $("otpResend").onclick = sendOtp;
+      $("otpForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!$("otpStep2").hidden) {
+          const btn = $("otpVerify"); btn.disabled = true; $("otpErr2").textContent = "";
+          try {
+            const d = await post("/api/auth/otp/verify", { phone: $("otpPhone").value, code: $("otpCode").value, name: $("otpName").value });
+            done(d.user);
+          } catch (err) { $("otpErr2").textContent = err.message; shake($("otpCode")); btn.disabled = false; }
+        } else sendOtp();
+      });
+      $("otpCode").addEventListener("input", () => { $("otpCode").value = $("otpCode").value.replace(/\D/g, "").slice(0, 6); });
+
+      // ---- password login / sign up
+      $("form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const btn = $("submit");
+        $("err").textContent = "";
+        btn.disabled = true;
+        try {
+          const body = mode === "signup"
+            ? { name: $("name").value, phone: $("identifier").value, password: $("password").value }
+            : { identifier: $("identifier").value, password: $("password").value };
+          const d = await post("/api/auth/" + mode, body);
+          done(d.user);
+        } catch (err) {
+          $("err").textContent = err.message;
+          shake($("identifier"));
+          btn.disabled = false;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#1c1210" />
+  <title>Verru Dhaba · Menu</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&family=Rye&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+  <script src="localapi.js"></script>
+</head>
+<body>
+  <div class="spices" aria-hidden="true"></div>
+
+  <header class="hero">
+    <a class="acct" id="acct" href="login.html">Log in</a>
+    <div class="steam" aria-hidden="true"><span></span><span></span><span></span></div>
+    <p class="hero-kicker">Since the highway days</p>
+    <h1 class="logo">Verru Dhaba</h1>
+    <p class="hero-sub">Fire-cooked. Hand-made. Served hot.</p>
+    <div class="table-chip" id="tableChip">Table <b id="tableNo">–</b></div>
+  </header>
+
+  <nav class="tabs" id="tabs" aria-label="Menu categories"></nav>
+
+  <main id="menu" class="menu">
+    <p class="state-msg" id="loading">Loading the menu…</p>
+  </main>
+
+  <footer class="foot">
+    <p>Prices in ₹ · Taxes extra</p>
+    <p>Made with ♥ at Verru Dhaba</p>
+  </footer>
+
+  <button class="cart-bar" id="cartBar" aria-label="View your order">
+    <span class="cart-left">
+      <span class="cart-icon">🛒<i class="badge" id="badge">0</i></span>
+      <span id="cartCount">0 items</span>
+    </span>
+    <span class="cart-right">View order · <b id="cartTotal">₹0</b></span>
+  </button>
+
+  <div class="overlay" id="overlay"></div>
+  <section class="sheet" id="sheet" aria-hidden="true" role="dialog" aria-label="Your order">
+    <div class="sheet-handle"></div>
+    <div class="sheet-head">
+      <h2>Your order</h2>
+      <button class="icon-btn" id="closeSheet" aria-label="Close">✕</button>
+    </div>
+
+    <div class="table-row" id="tableRow">
+      <label for="tableInput">Table number</label>
+      <input id="tableInput" inputmode="text" placeholder="e.g. 5" maxlength="4" />
+    </div>
+
+    <div class="table-row show" id="phoneRow">
+      <label for="phoneInput">Your mobile number (the restaurant confirms your order on WhatsApp)</label>
+      <input id="phoneInput" inputmode="numeric" maxlength="14" placeholder="10-digit mobile number" />
+    </div>
+
+    <ul class="order-list" id="orderList"></ul>
+
+    <textarea id="note" rows="2" maxlength="200" placeholder="Any note? (less spicy, no onion…)"></textarea>
+
+    <div class="sheet-total"><span>Total</span><b id="sheetTotal">₹0</b></div>
+
+    <div class="pay" id="payBox" hidden>
+      <p class="paytitle">How will you pay?</p>
+      <div class="payopts">
+        <label class="payopt"><input type="radio" name="pm" value="cash" checked /><span>💵 Cash at counter</span></label>
+        <label class="payopt"><input type="radio" name="pm" value="upi" /><span>📲 UPI (GPay, PhonePe, Paytm)</span></label>
+      </div>
+      <div class="upibox" id="upiBox" hidden>
+        <a class="btn upi-btn" id="upiPay" href="#">Pay with UPI app</a>
+        <div class="upiqr" id="upiQr"></div>
+        <p class="ometa">On a computer, scan this code with any UPI app. After paying, you can enter the transaction ID.</p>
+        <input id="upiRef" maxlength="40" placeholder="UPI transaction ID (optional)" autocomplete="off" />
+      </div>
+    </div>
+
+    <p class="err" id="orderErr" role="alert"></p>
+
+    <button class="wa-btn" id="waBtn">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12.04 2a9.93 9.93 0 0 0-8.5 15.04L2 22l5.1-1.5A9.94 9.94 0 1 0 12.04 2Zm5.8 14.1c-.25.7-1.43 1.34-1.98 1.4-.5.07-1.14.1-1.84-.12-.43-.14-.98-.32-1.68-.63-2.96-1.28-4.9-4.27-5.05-4.47-.15-.2-1.2-1.6-1.2-3.05 0-1.45.76-2.16 1.03-2.46.27-.3.6-.37.8-.37h.57c.18 0 .43-.07.67.52.25.6.85 2.07.92 2.22.07.15.12.32.02.52-.1.2-.15.32-.3.5-.15.17-.31.38-.45.51-.15.15-.3.31-.13.6.17.3.77 1.27 1.65 2.05 1.13 1 2.09 1.32 2.39 1.47.3.15.47.12.65-.07.17-.2.75-.87.95-1.17.2-.3.4-.25.67-.15.27.1 1.72.81 2.02.96.3.15.5.22.57.35.07.12.07.72-.18 1.42Z"/></svg>
+      <span id="waLabel">Order on WhatsApp</span>
+    </button>
+  </section>
+
+  <div class="toast" id="toast" role="status"></div>
+
+  <script src="qr.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

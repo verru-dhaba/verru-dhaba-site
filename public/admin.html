@@ -1,0 +1,588 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#1c1210" />
+  <meta name="robots" content="noindex" />
+  <title>Dashboard · Verru Dhaba</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&family=Rye&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+  <script src="localapi.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <h1>Dashboard</h1>
+    <div style="display:flex;gap:8px">
+      <button type="button" onclick="location.href='index.html'">View menu</button>
+      <button type="button" id="logout">Log out</button>
+    </div>
+  </header>
+
+  <nav class="atabs">
+    <button class="tab active" data-v="overview" type="button">Overview</button>
+    <button class="tab" data-v="active" type="button">Live orders<span class="tcount" id="liveCount" hidden>0</span></button>
+    <button class="tab" data-v="closed" type="button">Past orders</button>
+    <button class="tab" data-v="menu" type="button">Menu</button>
+    <button class="tab" data-v="payments" type="button">Payments</button>
+    <button class="tab" data-v="customers" type="button">Customers</button>
+    <button class="tab" data-v="qr" type="button">QR codes</button>
+    <button class="tab" data-v="settings" type="button">Settings</button>
+  </nav>
+
+  <main class="page wide" style="padding-top:8px">
+    <p class="notice" id="memWarn" hidden>This browser is not saving data (private window or restricted preview). Open the file in a normal Chrome or Edge window, or what you enter will be lost when the page closes.</p>
+    <p class="ometa" id="liveNote" style="margin:0 0 12px"><span class="livedot"></span>Updates every 8 seconds</p>
+    <div id="view"></div>
+  </main>
+
+  <!-- item editor -->
+  <div class="modal" id="itemModal">
+    <form class="box" id="itemForm" novalidate>
+      <h3 id="itemTitle">Add item</h3>
+      <label class="field"><span>Category</span><select id="fCat"></select></label>
+      <label class="field"><span>Name</span><input id="fName" maxlength="80" /></label>
+      <label class="field"><span>Description</span><input id="fDesc" maxlength="160" /></label>
+      <label class="field"><span>Price (₹)</span><input id="fPrice" inputmode="numeric" /></label>
+      <label class="chk"><input type="checkbox" id="fVeg" /> Vegetarian</label>
+      <label class="chk"><input type="checkbox" id="fAvail" /> Available today</label>
+      <p class="err" id="itemErr" role="alert"></p>
+      <div class="btnrow">
+        <button class="btn ghost" type="button" id="itemCancel">Cancel</button>
+        <button class="btn" type="submit">Save</button>
+      </div>
+      <button class="btn danger" type="button" id="itemDelete" style="margin-top:10px" hidden>Delete item</button>
+    </form>
+  </div>
+
+  <!-- category editor -->
+  <div class="modal" id="catModal">
+    <form class="box" id="catForm" novalidate>
+      <h3 id="catTitle">Add category</h3>
+      <div class="row2">
+        <label class="field"><span>Icon</span><input id="cEmoji" maxlength="8" placeholder="🍛" /></label>
+        <label class="field"><span>Name</span><input id="cName" maxlength="40" /></label>
+      </div>
+      <p class="err" id="catErr" role="alert"></p>
+      <div class="btnrow">
+        <button class="btn ghost" type="button" id="catCancel">Cancel</button>
+        <button class="btn" type="submit">Save</button>
+      </div>
+      <button class="btn danger" type="button" id="catDelete" style="margin-top:10px" hidden>Delete category and its items</button>
+    </form>
+  </div>
+
+  <div class="modal" id="bulkModal">
+    <form class="box" id="bulkForm" novalidate>
+      <h3>Add many items at once</h3>
+      <p class="ometa" style="margin:0 0 10px">One item per line:<br><b>Category, Item name, Price, v or n</b> (v = veg, n = non-veg). Description is optional as a 5th part.</p>
+      <label class="field"><span>Your items</span><textarea id="bulkText" rows="9" placeholder="Starters, Paneer Tikka, 220, v&#10;Starters, Chicken 65, 240, n&#10;Breads, Butter Naan, 40, v, Soft and buttery"></textarea></label>
+      <p class="err" id="bulkErr" role="alert" style="white-space:pre-line"></p>
+      <div class="btnrow"><button class="btn ghost" type="button" id="bulkCancel">Cancel</button><button class="btn" type="submit" id="bulkSave">Add items</button></div>
+    </form>
+  </div>
+
+  <div class="toast" id="toast" role="status"></div>
+
+  <script src="qr.js"></script>
+  <script>
+    (function () {
+      const $ = (id) => document.getElementById(id);
+      const money = (n) => "₹" + Number(n).toLocaleString("en-IN");
+      const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+      const when = (s) => new Date(s.replace(" ", "T") + "Z").toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+
+      async function api(url, method, body) {
+        const r = await fetch(url, {
+          method: method || "GET",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        if (r.status === 401 || r.status === 403) { location.href = "login.html?next=admin.html"; throw new Error("auth"); }
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.error || "Something went wrong");
+        return d;
+      }
+
+      let toastTimer;
+      function toast(m) {
+        const t = $("toast"); t.textContent = m; t.classList.add("show");
+        clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("show"), 2200);
+      }
+
+      let view = "overview";
+      let menu = [];
+      let knownIds = null; // to highlight and beep for new orders
+
+      // ---------- tabs ----------
+      document.querySelectorAll(".atabs .tab").forEach((b) => b.addEventListener("click", () => {
+        document.querySelectorAll(".atabs .tab").forEach((x) => x.classList.toggle("active", x === b));
+        view = b.dataset.v;
+        $("liveNote").hidden = !["active", "closed", "overview"].includes(view);
+        render();
+      }));
+
+      // ---------- orders ----------
+      const NEXT = { new: ["preparing", "Start preparing"], preparing: ["served", "Mark served"], served: ["paid", "Mark paid"] };
+
+      function orderCard(o, fresh) {
+        const nxt = NEXT[o.status];
+        return `<article class="ocard${fresh ? " fresh" : ""}">
+          <div class="ohead">
+            <div><div class="otable">Table ${esc(o.table_no)}</div>
+              <div class="ometa">#${o.id} · ${when(o.created_at)}${o.customer ? " · " + esc(o.customer) : ""}</div></div>
+            <span><span class="pill ${o.status}">${o.status}</span><span class="pill pay">${o.payment_method === "upi" ? "UPI" : "Cash"}</span></span>
+          </div>
+          <ul class="olines">${o.items.map((i) => `<li><span>${esc(i.name)} × ${i.qty}</span><span>${money(i.price * i.qty)}</span></li>`).join("")}</ul>
+          ${o.payment_ref ? `<p class="onote">UPI ref: ${esc(o.payment_ref)}</p>` : ""}
+          ${o.note ? `<p class="onote">Note: ${esc(o.note)}</p>` : ""}
+          <div class="ofoot">
+            <b>${money(o.total)}</b>
+            <div class="acts">
+              ${o.phone && o.status !== "cancelled" ? `<button class="wa" data-wa="${o.id}" data-ph="${esc(o.phone)}">💬 Confirm on WhatsApp</button>` : ""}
+              ${nxt ? `<button data-st="${nxt[0]}" data-id="${o.id}">${nxt[1]}</button>` : ""}
+              ${o.status === "new" || o.status === "preparing" ? `<button class="dng" data-st="cancelled" data-id="${o.id}">Cancel</button>` : ""}
+              ${o.status === "cancelled" || o.status === "paid" ? `<button class="alt" data-st="new" data-id="${o.id}">Reopen</button>` : ""}
+            </div>
+          </div>
+        </article>`;
+      }
+
+      let orderMap = new Map();
+      // opens WhatsApp with a ready confirmation message to the customer
+      function confirmOnWhatsApp(o) {
+        const lines = o.items.map((i) => `${i.name} x ${i.qty}`).join(", ");
+        const msg = `Hello${o.customer ? " " + o.customer : ""}! Your order #${o.id} at Verru Dhaba (Table ${o.table_no}) is confirmed.\n` +
+          `${lines}\nTotal: ${money(o.total)}\nIt will be ready soon. Thank you! 🙏`;
+        const win = window.open("https://wa.me/91" + o.phone + "?text=" + encodeURIComponent(msg), "_blank");
+        if (!win) location.href = "https://wa.me/91" + o.phone + "?text=" + encodeURIComponent(msg);
+      }
+
+      async function loadOrders(initial) {
+        if (view !== "active" && view !== "closed") return;
+        const d = await api("/api/admin/orders?view=" + view);
+        const live = (d.counts.new || 0) + (d.counts.preparing || 0) + (d.counts.served || 0);
+        $("liveCount").textContent = live;
+        $("liveCount").hidden = !live;
+
+        let freshIds = new Set();
+        if (view === "active") {
+          const ids = d.orders.map((o) => o.id);
+          if (knownIds) {
+            ids.forEach((id) => { if (!knownIds.has(id)) freshIds.add(id); });
+            if (freshIds.size) { toast("New order received"); beep(); }
+          }
+          knownIds = new Set(ids);
+        }
+        if (view === "menu") return;
+        orderMap = new Map(d.orders.map((o) => [o.id, o]));
+        $("view").innerHTML = d.orders.length
+          ? d.orders.map((o) => orderCard(o, freshIds.has(o.id))).join("")
+          : `<p class="state-msg">${view === "active" ? "No live orders. New orders appear here by themselves." : "No past orders yet."}</p>`;
+      }
+
+      function beep() {
+        try {
+          const ctx = new (window.AudioContext || window.webkitAudioContext)();
+          const o = ctx.createOscillator(), g = ctx.createGain();
+          o.frequency.value = 880; g.gain.value = 0.08;
+          o.connect(g); g.connect(ctx.destination);
+          o.start(); o.stop(ctx.currentTime + 0.25);
+        } catch (_) {}
+      }
+
+      $("view").addEventListener("click", async (e) => {
+        const pf = e.target.closest("[data-pf]");
+        if (pf) { payFilter = pf.dataset.pf; await renderPayments(); return; }
+        const pay = e.target.closest("[data-pay]");
+        if (pay) {
+          try { await api("/api/admin/orders/" + pay.dataset.pay, "PATCH", { status: "paid" }); toast("Marked paid"); await renderPayments(); }
+          catch (err) { toast(err.message); }
+          return;
+        }
+        const wa = e.target.closest("[data-wa]");
+        if (wa) {
+          const o = orderMap.get(Number(wa.dataset.wa));
+          if (!o) return;
+          confirmOnWhatsApp(o); // open first, inside the click, so the browser doesn't block it
+          if (o.status === "new") {
+            try { await api("/api/admin/orders/" + o.id, "PATCH", { status: "preparing" }); await loadOrders(); toast("Confirmed — now preparing"); }
+            catch (err) { toast(err.message); }
+          }
+          return;
+        }
+        const st = e.target.closest("[data-st]");
+        if (st) {
+          try {
+            await api("/api/admin/orders/" + st.dataset.id, "PATCH", { status: st.dataset.st });
+            await loadOrders();
+          } catch (err) { toast(err.message); }
+          return;
+        }
+        const ex = e.target.closest("[data-exp]");
+        if (ex) {
+          try {
+            const r = await fetch("/api/admin/export/" + ex.dataset.exp, { credentials: "same-origin" });
+            if (!r.ok) throw new Error("x");
+            const url = URL.createObjectURL(new Blob([await r.text()], { type: "text/csv" }));
+            const dl = document.createElement("a"); dl.href = url; dl.download = "verru-dhaba-" + ex.dataset.exp + ".csv";
+            document.body.appendChild(dl); dl.click(); dl.remove(); setTimeout(() => URL.revokeObjectURL(url), 2000);
+          } catch (err) { toast("Could not download the file"); }
+          return;
+        }
+        const a = e.target.closest("[data-act]");
+        if (!a) return;
+        const act = a.dataset.act, id = Number(a.dataset.id);
+        if (act === "add-cat") openCat();
+        if (act === "bulk") openBulk();
+        if (act === "edit-cat") openCat(menu.find((c) => c.id === id));
+        if (act === "add-item") openItem(null, id);
+        if (act === "edit-item") { for (const c of menu) { const it = c.items.find((i) => i.id === id); if (it) openItem(it); } }
+        if (act === "toggle") {
+          let it; menu.forEach((c) => c.items.forEach((i) => { if (i.id === id) it = i; }));
+          try { await api("/api/admin/items/" + id, "PATCH", { available: !it.available }); await loadMenu(); toast(it.available ? "Marked sold out" : "Back on the menu"); }
+          catch (err) { toast(err.message); }
+        }
+      });
+
+      // ---------- menu ----------
+      async function loadMenu() {
+        menu = (await api("/api/admin/menu")).categories;
+        if (view === "menu") renderMenu();
+      }
+      function renderMenu() {
+        $("view").innerHTML = `<div style="margin-bottom:16px;display:flex;gap:8px;flex-wrap:wrap"><button class="small add" data-act="add-cat">+ Add category</button><button class="small add" data-act="bulk">+ Add many items</button></div>` +
+          menu.map((c) => `
+          <section class="catblock">
+            <div class="cathead">
+              <h3>${esc(c.emoji || "")} ${esc(c.name)}</h3>
+              <div style="display:flex;gap:6px">
+                <button class="small" data-act="edit-cat" data-id="${c.id}">Edit</button>
+                <button class="small add" data-act="add-item" data-id="${c.id}">+ Item</button>
+              </div>
+            </div>
+            ${c.items.length ? c.items.map((i) => `
+              <div class="arow${i.available ? "" : " off"}">
+                <div style="min-width:0">
+                  <div class="nm"><i class="mark ${i.veg ? "" : "nv"}"></i>${esc(i.name)}</div>
+                  <div class="ds">${esc(i.description)}</div>
+                  <div class="pr">${money(i.price)}</div>
+                </div>
+                <div style="display:flex;gap:6px;flex:none">
+                  <button class="small" data-act="toggle" data-id="${i.id}">${i.available ? "Sold out" : "Restock"}</button>
+                  <button class="small" data-act="edit-item" data-id="${i.id}">Edit</button>
+                </div>
+              </div>`).join("") : `<p class="ometa">No items yet.</p>`}
+          </section>`).join("");
+      }
+
+      // ---------- item modal ----------
+      let editingItem = null;
+      function openItem(it, catId) {
+        editingItem = it;
+        $("itemTitle").textContent = it ? "Edit item" : "Add item";
+        $("fCat").innerHTML = menu.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+        $("fCat").value = it ? it.category_id : catId;
+        $("fName").value = it ? it.name : "";
+        $("fDesc").value = it ? it.description : "";
+        $("fPrice").value = it ? it.price : "";
+        $("fVeg").checked = it ? it.veg : true;
+        $("fAvail").checked = it ? it.available : true;
+        $("itemDelete").hidden = !it;
+        $("itemErr").textContent = "";
+        $("itemModal").classList.add("show");
+      }
+      $("itemCancel").onclick = () => $("itemModal").classList.remove("show");
+      $("itemForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const price = Number($("fPrice").value);
+        const body = {
+          category_id: Number($("fCat").value), name: $("fName").value, description: $("fDesc").value,
+          price, veg: $("fVeg").checked, available: $("fAvail").checked,
+        };
+        if (!Number.isInteger(price) || price < 0) return ($("itemErr").textContent = "Enter the price as a whole number");
+        try {
+          if (editingItem) await api("/api/admin/items/" + editingItem.id, "PATCH", body);
+          else await api("/api/admin/items", "POST", body);
+          $("itemModal").classList.remove("show");
+          await loadMenu(); toast("Saved");
+        } catch (err) { $("itemErr").textContent = err.message; }
+      });
+      let confirmItem = false;
+      $("itemDelete").onclick = async () => {
+        if (!confirmItem) { confirmItem = true; $("itemDelete").textContent = "Tap again to delete for good"; return; }
+        confirmItem = false; $("itemDelete").textContent = "Delete item";
+        try { await api("/api/admin/items/" + editingItem.id, "DELETE"); $("itemModal").classList.remove("show"); await loadMenu(); toast("Item deleted"); }
+        catch (err) { $("itemErr").textContent = err.message; }
+      };
+
+      // ---------- category modal ----------
+      let editingCat = null;
+      function openCat(c) {
+        editingCat = c || null;
+        $("catTitle").textContent = c ? "Edit category" : "Add category";
+        $("cName").value = c ? c.name : "";
+        $("cEmoji").value = c ? c.emoji : "";
+        $("catDelete").hidden = !c;
+        $("catErr").textContent = "";
+        $("catModal").classList.add("show");
+      }
+      $("catCancel").onclick = () => $("catModal").classList.remove("show");
+      $("catForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const body = { name: $("cName").value, emoji: $("cEmoji").value };
+        try {
+          if (editingCat) await api("/api/admin/categories/" + editingCat.id, "PATCH", body);
+          else await api("/api/admin/categories", "POST", body);
+          $("catModal").classList.remove("show");
+          await loadMenu(); toast("Saved");
+        } catch (err) { $("catErr").textContent = err.message; }
+      });
+      let confirmCat = false;
+      $("catDelete").onclick = async () => {
+        if (!confirmCat) { confirmCat = true; $("catDelete").textContent = "Tap again to delete for good"; return; }
+        confirmCat = false; $("catDelete").textContent = "Delete category and its items";
+        try { await api("/api/admin/categories/" + editingCat.id, "DELETE"); $("catModal").classList.remove("show"); await loadMenu(); toast("Category deleted"); }
+        catch (err) { $("catErr").textContent = err.message; }
+      };
+
+
+      // ---------- bulk add ----------
+      function openBulk() { $("bulkText").value = ""; $("bulkErr").textContent = ""; $("bulkModal").classList.add("show"); }
+      $("bulkCancel").onclick = () => $("bulkModal").classList.remove("show");
+      $("bulkForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const rows = [], errs = [];
+        $("bulkText").value.split("\n").forEach((line, n) => {
+          if (!line.trim()) return;
+          const p = line.split(/[,|\t]/).map((x) => x.trim());
+          const price = Number(p[2]);
+          if (p.length < 3 || !p[0] || !p[1]) errs.push("Line " + (n + 1) + ": use Category, Item name, Price, v or n");
+          else if (!Number.isInteger(price) || price < 0) errs.push("Line " + (n + 1) + ": price must be a whole number");
+          else rows.push({ cat: p[0], name: p[1], price, veg: !/^n/i.test(p[3] || "v"), desc: p.slice(4).join(", ") });
+        });
+        if (errs.length) return ($("bulkErr").textContent = errs.slice(0, 6).join("\n"));
+        if (!rows.length) return ($("bulkErr").textContent = "Type at least one item");
+        const btn = $("bulkSave"); btn.disabled = true; $("bulkErr").textContent = "";
+        try {
+          await loadMenu();
+          const ids = {}; menu.forEach((c) => { ids[c.name.toLowerCase()] = c.id; });
+          for (const r of rows) {
+            const key = r.cat.toLowerCase();
+            if (!ids[key]) ids[key] = (await api("/api/admin/categories", "POST", { name: r.cat })).id;
+            await api("/api/admin/items", "POST", { category_id: ids[key], name: r.name, description: r.desc, price: r.price, veg: r.veg, available: true });
+          }
+          $("bulkModal").classList.remove("show"); await loadMenu(); toast(rows.length + " items added");
+        } catch (err) { $("bulkErr").textContent = err.message; }
+        btn.disabled = false;
+      });
+
+      // ---------- QR codes ----------
+      function qrSvg(text) {
+        const q = qrcode(0, "M"); q.addData(text); q.make();
+        const n = q.getModuleCount(), m = 2, cell = 6, size = (n + m * 2) * cell;
+        let d = "";
+        for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (q.isDark(r, c)) d += `M${(c + m) * cell} ${(r + m) * cell}h${cell}v${cell}h-${cell}z`;
+        return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" width="100%" role="img" aria-label="QR code"><rect width="${size}" height="${size}" fill="#fff"/><path d="${d}" fill="#000"/></svg>`;
+      }
+      function renderQr() {
+        let saved = {};
+        try { saved = JSON.parse(localStorage.getItem("vd_qr") || "{}"); } catch (e) {}
+        const base = saved.base || (window.VD_STANDALONE ? location.href.split("#")[0] : location.href.split("#")[0].split("?")[0].replace(/[^/]*$/, ""));
+        $("view").innerHTML = `
+          <div class="panel" style="margin-top:0">
+            <p class="ometa" style="margin:0 0 12px">Print one code per table. When a customer scans it, the menu opens for that table, and their order goes to WhatsApp 9019934781 with the table number.</p>
+            <label class="field"><span>Your website link (the public address customers open)</span><input id="qrBase" inputmode="url" value="${esc(base)}" /></label>
+            <div class="row2">
+              <label class="field"><span>First table</span><input id="qrFrom" inputmode="numeric" value="${esc(saved.from || 1)}" /></label>
+              <label class="field"><span>Last table</span><input id="qrTo" inputmode="numeric" value="${esc(saved.to || 10)}" /></label>
+            </div>
+            <p class="err" id="qrErr" role="alert"></p>
+            <div class="btnrow"><button class="btn" id="qrMake" type="button">Make QR codes</button><button class="btn ghost" id="qrPrint" type="button">Print</button></div>
+          </div>
+          <div id="qrSheet" class="qrsheet"></div>`;
+        $("qrMake").onclick = makeQr;
+        $("qrPrint").onclick = () => { if (!$("qrSheet").children.length) makeQr(); window.print(); };
+        makeQr();
+      }
+      function makeQr() {
+        let base = $("qrBase").value.trim();
+        const from = Number($("qrFrom").value), to = Number($("qrTo").value);
+        if (!/^https?:\/\/|^file:\/\//i.test(base)) return ($("qrErr").textContent = "The link must start with https://");
+        if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from || to - from > 99) return ($("qrErr").textContent = "Enter a table range like 1 to 10 (up to 100 tables)");
+        let warn = "";
+        if (/^file:|localhost|127\.0\.0\.1|192\.168\.|10\.\d+\.\d+\.\d+/i.test(base)) warn = "This link only works on your own computer or Wi-Fi. For customers, use your public website link.";
+        $("qrErr").textContent = warn;
+        try { localStorage.setItem("vd_qr", JSON.stringify({ base, from, to })); } catch (e) {}
+        const hashMode = !!window.VD_STANDALONE;
+        base = base.split("#")[0].split("?")[0];
+        let html = "";
+        for (let n = from; n <= to; n++) {
+          const link = hashMode ? base + "#table-" + n : base + "?table=" + n;
+          html += `<div class="qrcard">${qrSvg(link)}<div class="qrt">Table ${n}</div><div class="qrs">Scan to see the menu and order</div></div>`;
+        }
+        $("qrSheet").innerHTML = html;
+      }
+
+
+      // ---------- overview ----------
+      async function pollNew() {
+        const d = await api("/api/admin/orders?view=active");
+        const ids = d.orders.map((o) => o.id);
+        if (knownIds) { if (ids.some((id) => !knownIds.has(id))) { toast("New order received"); beep(); } }
+        knownIds = new Set(ids);
+        const live = (d.counts.new || 0) + (d.counts.preparing || 0) + (d.counts.served || 0);
+        $("liveCount").textContent = live; $("liveCount").hidden = !live;
+      }
+      async function renderOverview() {
+        const s = await api("/api/admin/stats");
+        if (view !== "overview") return;
+        const max = Math.max(1, ...s.last7.map((d) => d.sales));
+        const tile = (l, v, sub) => `<div class="tile"><div class="tl">${l}</div><div class="tv">${v}</div><div class="ts">${sub || "&nbsp;"}</div></div>`;
+        const mlabel = (m) => (m === "upi" ? "UPI" : "Cash");
+        $("view").innerHTML = `
+          <div class="tiles">
+            ${tile("Today's orders", s.today_orders, "not cancelled")}
+            ${tile("Today's sales", money(s.today_sales), "paid orders")}
+            ${tile("Awaiting payment", money(s.pending_amount), s.pending_orders + " open orders")}
+            ${tile("All-time sales", money(s.all_time_sales), s.paid_orders + " paid orders")}
+          </div>
+          <div class="sect"><h4>Sales, last 7 days (paid)</h4>
+            <div class="bars">${s.last7.map((d) => `<div class="bar"><b>${d.sales ? money(d.sales) : ""}</b><i style="height:${Math.round((d.sales / max) * 78)}%"></i><span>${new Date(d.date + "T00:00:00").toLocaleDateString("en-IN", { weekday: "short" })}</span></div>`).join("")}</div>
+          </div>
+          <div class="sect"><h4>Payments received</h4>
+            ${s.by_method.length ? s.by_method.map((m) => `<div class="rowl"><span>${mlabel(m.method)} · ${m.orders} orders</span><span>${money(m.amount)}</span></div>`).join("") : '<p class="ometa" style="margin:0">No paid orders yet.</p>'}
+          </div>
+          <div class="sect"><h4>Top items, last 30 days</h4>
+            ${s.top_items.length ? s.top_items.map((t) => `<div class="rowl"><span>${esc(t.name)} × ${t.qty}</span><span>${money(t.amount)}</span></div>`).join("") : '<p class="ometa" style="margin:0">No orders yet.</p>'}
+          </div>
+          <div class="sect"><h4>Your database</h4>
+            <div class="rowl"><span>Customers with accounts</span><span>${s.customers}</span></div>
+            <div class="rowl"><span>Menu items</span><span>${s.menu_items}</span></div>
+            <div class="rowl"><span>Orders paid / open</span><span>${s.paid_orders} / ${s.pending_orders}</span></div>
+            <div class="dl" style="margin-top:12px">
+              <button class="small add" type="button" data-exp="orders">Download orders (CSV)</button>
+              <button class="small add" type="button" data-exp="customers">Download customers (CSV)</button>
+              <button class="small add" type="button" data-exp="menu">Download menu (CSV)</button>
+            </div>
+          </div>`;
+      }
+
+      // ---------- payments (UPI / cash) ----------
+      let payFilter = "";
+      async function renderPayments() {
+        const d = await api("/api/admin/payments" + (payFilter ? "?method=" + payFilter : ""));
+        if (view !== "payments") return;
+        const S = (m) => d.summary.find((x) => x.method === m) || { n: 0, received: 0, pending: 0 };
+        const u = S("upi"), c = S("cash");
+        const chip = (v, t) => `<button type="button" class="small ${payFilter === v ? "add" : ""}" data-pf="${v}">${t}</button>`;
+        $("view").innerHTML = `
+          <div class="tiles">
+            <div class="tile"><div class="tl">UPI received</div><div class="tv">${money(u.received)}</div><div class="ts">${u.n} UPI orders</div></div>
+            <div class="tile"><div class="tl">UPI waiting to be confirmed</div><div class="tv">${money(u.pending)}</div><div class="ts">check your UPI app, then Mark paid</div></div>
+            <div class="tile"><div class="tl">Cash received</div><div class="tv">${money(c.received)}</div><div class="ts">${c.n} cash orders</div></div>
+            <div class="tile"><div class="tl">Cash still to collect</div><div class="tv">${money(c.pending)}</div></div>
+          </div>
+          <div class="acts" style="margin:0 0 12px">${chip("", "All")} ${chip("upi", "UPI only")} ${chip("cash", "Cash only")}</div>
+          ${d.rows.length ? d.rows.map((o) => `<div class="arow"><div style="min-width:0">
+              <div class="nm">Table ${esc(o.table_no)} · #${o.id} <span class="pill pay">${o.payment_method === "upi" ? "UPI" : "Cash"}</span> <span class="pill ${o.status}">${o.status}</span></div>
+              <div class="ds">${when(o.created_at)}${o.customer ? " · " + esc(o.customer) : ""}${o.phone ? " · " + esc(o.phone) : ""}</div>
+              ${o.payment_method === "upi" ? `<div class="ds">UPI ref: ${o.payment_ref ? esc(o.payment_ref) : "not entered"}</div>` : ""}
+            </div><div style="text-align:right;flex:none"><div class="pr">${money(o.total)}</div>
+              ${o.status !== "paid" ? `<button class="small add" type="button" data-pay="${o.id}">Mark paid</button>` : ""}</div></div>`).join("")
+            : '<p class="state-msg">No payments yet.</p>'}`;
+      }
+
+      // ---------- customers ----------
+      async function renderCustomers() {
+        const d = await api("/api/admin/customers");
+        if (view !== "customers") return;
+        const when2 = (iso) => (iso ? when(iso) : "never");
+        $("view").innerHTML = `<p class="ometa" style="margin:0 0 12px">${d.customers.length} customers with accounts. Guests who ordered without an account: ${d.guest.n} orders (${money(d.guest.s)}).</p>` +
+          (d.customers.length ? d.customers.map((c) => `<div class="arow"><div style="min-width:0"><div class="nm">${esc(c.name)}</div><div class="ds">${esc(c.phone)} · joined ${when(c.created_at)}</div><div class="ds">Last order: ${when2(c.last_order)}</div></div><div style="text-align:right;flex:none"><div class="pr">${money(c.spent)}</div><div class="ds">${c.orders} orders</div></div></div>`).join("") : '<p class="state-msg">No customer accounts yet. They appear when someone signs up.</p>');
+      }
+
+      // ---------- settings ----------
+      async function renderSettings() {
+        const s = await api("/api/admin/settings");
+        if (view !== "settings") return;
+        const wa = /^91\d{10}$/.test(s.whatsapp) ? s.whatsapp.slice(2) : s.whatsapp;
+        $("view").innerHTML = `
+          <form class="panel" id="setForm" style="margin-top:0" novalidate>
+            <h4 style="margin:0 0 12px;color:var(--saffron)">Restaurant and payments</h4>
+            <label class="field"><span>Restaurant name</span><input id="sRest" maxlength="40" value="${esc(s.restaurant)}" /></label>
+            <label class="field"><span>WhatsApp number that receives orders</span><input id="sWa" inputmode="numeric" value="${esc(wa)}" /></label>
+            <label class="field"><span>UPI ID for payments (leave empty for cash only)</span><input id="sUpi" placeholder="name@bank" value="${esc(s.upi_id)}" /></label>
+            <label class="field"><span>Name shown in the UPI app</span><input id="sUpiName" maxlength="40" value="${esc(s.upi_name)}" /></label>
+            <p class="err" id="sErr" role="alert"></p>
+            <button class="btn" id="sSave" type="submit">Save settings</button>
+          </form>
+          <form class="panel" id="pwForm" novalidate>
+            <h4 style="margin:0 0 12px;color:var(--saffron)">Change admin password</h4>
+            <label class="field"><span>Current password</span><input id="pCur" type="password" autocomplete="current-password" /></label>
+            <label class="field"><span>New password (8 or more characters)</span><input id="pNew" type="password" autocomplete="new-password" /></label>
+            <p class="err" id="pErr" role="alert"></p>
+            <button class="btn ghost" id="pSave" type="submit">Change password</button>
+          </form>
+          ${window.VD_STANDALONE || window.VD_LOCAL ? `<div class="panel" id="demoPanel">
+            <h4 style="margin:0 0 8px;color:var(--saffron)">Demo data (this browser only)</h4>
+            <p class="ometa" style="margin:0 0 12px">Fill the dashboard with sample customers and orders so you can see every feature. You can remove them again.</p>
+            <div class="btnrow"><button class="btn" type="button" data-demo="load">Load sample data</button><button class="btn ghost" type="button" data-demo="clear">Remove sample data</button></div>
+            <button class="btn danger" type="button" data-demo="reset" style="margin-top:10px">Erase everything and start fresh</button>
+          </div>` : ""}`;
+        const dp = $("demoPanel");
+        if (dp) dp.addEventListener("click", async (e) => {
+          const b = e.target.closest("[data-demo]"); if (!b) return;
+          const a = b.dataset.demo;
+          if (a === "reset" && !b.dataset.sure) { b.dataset.sure = "1"; b.textContent = "Tap again to erase everything"; return; }
+          try {
+            await api(a === "reset" ? "/api/admin/reset" : "/api/admin/demo", "POST", { action: a });
+            if (a === "reset") { toast("Everything erased"); go("login"); return; }
+            toast(a === "load" ? "Sample data loaded" : "Sample data removed");
+            document.querySelector('.atabs [data-v="overview"]').click();
+          } catch (err) { toast("Could not do that"); }
+        });
+        $("setForm").addEventListener("submit", async (e) => {
+          e.preventDefault(); $("sErr").textContent = ""; $("sSave").disabled = true;
+          try { await api("/api/admin/settings", "PUT", { restaurant: $("sRest").value, whatsapp: $("sWa").value, upi_id: $("sUpi").value, upi_name: $("sUpiName").value }); toast("Settings saved"); }
+          catch (err) { $("sErr").textContent = err.message; }
+          $("sSave").disabled = false;
+        });
+        $("pwForm").addEventListener("submit", async (e) => {
+          e.preventDefault(); $("pErr").textContent = ""; $("pSave").disabled = true;
+          try { await api("/api/admin/password", "POST", { current: $("pCur").value, next: $("pNew").value }); $("pCur").value = ""; $("pNew").value = ""; toast("Password changed"); }
+          catch (err) { $("pErr").textContent = err.message; }
+          $("pSave").disabled = false;
+        });
+      }
+
+      // ---------- shell ----------
+      async function render() {
+        $("memWarn").hidden = !window.VD_MEMORY_ONLY;
+        if (view === "menu") { await loadMenu(); renderMenu(); }
+        else if (view === "qr") { renderQr(); }
+        else if (view === "overview") { $("view").innerHTML = '<p class="state-msg">Loading…</p>'; await renderOverview(); pollNew().catch(() => {}); }
+        else if (view === "payments") { $("view").innerHTML = '<p class="state-msg">Loading…</p>'; await renderPayments(); }
+        else if (view === "customers") { $("view").innerHTML = '<p class="state-msg">Loading…</p>'; await renderCustomers(); }
+        else if (view === "settings") { $("view").innerHTML = '<p class="state-msg">Loading…</p>'; await renderSettings(); }
+        else { $("view").innerHTML = '<p class="state-msg">Loading…</p>'; await loadOrders(); }
+      }
+      $("logout").onclick = async () => {
+        await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+        location.href = "login.html";
+      };
+
+      render();
+      async function tick() {
+        if (view === "active" || view === "closed") return loadOrders();
+        await pollNew();
+        if (view === "overview") await renderOverview();
+      }
+      setInterval(() => { if (document.hidden) return; tick().catch(() => {}); }, 8000);
+    })();
+  </script>
+</body>
+</html>

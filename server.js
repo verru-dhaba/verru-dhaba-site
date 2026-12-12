@@ -1,0 +1,664 @@
+require("dotenv").config();
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+const express = require("express");
+const cookieParser = require("cookie-parser");
+const rateLimit = require("express-rate-limit");
+const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
+const { db, DATA_DIR } = require("./db");
+
+const PORT = Number(process.env.PORT) || 3000;
+const WHATSAPP_NUMBER = (process.env.WHATSAPP_NUMBER || "919019934781").replace(/\D/g, "");
+const RESTAURANT = "Verru Dhaba";
+const REQUIRE_LOGIN = String(process.env.REQUIRE_CUSTOMER_LOGIN).toLowerCase() === "true";
+const COOKIE_SECURE = String(process.env.COOKIE_SECURE).toLowerCase() === "true";
+const COOKIE_NAME = "vd_token";
+
+// ---------- secret ----------
+function loadSecret() {
+  if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
+  const file = path.join(DATA_DIR, "secret.key");
+  if (fs.existsSync(file)) return fs.readFileSync(file, "utf8").trim();
+  const s = crypto.randomBytes(48).toString("hex");
+  fs.writeFileSync(file, s, { mode: 0o600 });
+  return s;
+}
+const SECRET = loadSecret();
+
+const app = express();
+if (process.env.TRUST_PROXY) app.set("trust proxy", Number(process.env.TRUST_PROXY) || 1);
+app.disable("x-powered-by");
+app.use(express.json({ limit: "50kb" }));
+app.use(cookieParser());
+app.use((req, res, next) => {
+  res.set({
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
+  });
+  next();
+});
+
+// ---------- helpers ----------
+const money = (n) => "₹" + Number(n).toLocaleString("en-IN");
+const bad = (res, msg, code = 400) => res.status(code).json({ error: msg });
+const str = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+const isInt = (v) => Number.isInteger(v);
+
+function normPhone(v) {
+  let d = String(v || "").replace(/\D/g, "");
+  if (d.length === 12 && d.startsWith("91")) d = d.slice(2);
+  return /^\d{10}$/.test(d) ? d : null;
+}
+
+function publicUser(u) {
+  return { id: u.id, name: u.name, identifier: u.identifier, role: u.role };
+}
+
+function setLogin(res, user) {
+  const hours = user.role === "admin" ? 12 : 24 * 14;
+  const token = jwt.sign({ uid: user.id }, SECRET, { expiresIn: hours + "h" });
+  res.cookie(COOKIE_NAME, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: COOKIE_SECURE,
+    maxAge: hours * 3600 * 1000,
+    path: "/",
+  });
+}
+
+// attach req.user if a valid cookie is present
+function attachUser(req, _res, next) {
+  const token = req.cookies[COOKIE_NAME];
+  if (token) {
+    try {
+      const { uid } = jwt.verify(token, SECRET);
+      const u = db.prepare("SELECT id, name, identifier, role FROM users WHERE id = ?").get(uid);
+      if (u) req.user = u;
+    } catch (_) {
+      /* expired or invalid: treat as logged out */
+    }
+  }
+  next();
+}
+app.use(attachUser);
+
+const requireAuth = (req, res, next) => (req.user ? next() : bad(res, "Please log in", 401));
+const requireAdmin = (req, res, next) => {
+  if (!req.user) return bad(res, "Please log in", 401);
+  if (req.user.role !== "admin") return bad(res, "Admins only", 403);
+  next();
+};
+
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 25,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many attempts. Try again in a few minutes." },
+});
+const orderLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  limit: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many orders from this device. Please wait a few minutes." },
+});
+
+// ---------- settings (editable in the dashboard) ----------
+const TZ_MIN = Number(process.env.TZ_OFFSET_MIN) || 330; // India = +5:30
+function getSettings() {
+  const s = Object.fromEntries(db.prepare("SELECT key, value FROM settings").all().map((r) => [r.key, r.value]));
+  const restaurant = s.restaurant || RESTAURANT;
+  return {
+    restaurant,
+    whatsapp: s.whatsapp || WHATSAPP_NUMBER,
+    upi_id: s.upi_id !== undefined ? s.upi_id : process.env.UPI_ID || "",
+    upi_name: s.upi_name || restaurant,
+  };
+}
+function setSetting(k, v) {
+  db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(k, v);
+}
+
+// ---------- config ----------
+app.get("/api/config", (_req, res) => {
+  const s = getSettings();
+  res.json({
+    restaurant: s.restaurant,
+    requireLogin: REQUIRE_LOGIN,
+    otp: { testMode: OTP_TEST_MODE },
+    payments: { cash: true, upi: !!s.upi_id, upiId: s.upi_id, upiName: s.upi_name },
+  });
+});
+
+// ---------- auth ----------
+app.post("/api/auth/signup", authLimiter, (req, res) => {
+  const name = str(req.body.name, 60);
+  const phone = normPhone(req.body.phone);
+  const password = typeof req.body.password === "string" ? req.body.password : "";
+  if (name.length < 2) return bad(res, "Please enter your name");
+  if (!phone) return bad(res, "Enter a valid 10-digit mobile number");
+  if (password.length < 6 || password.length > 100) return bad(res, "Password must be at least 6 characters");
+  if (db.prepare("SELECT 1 FROM users WHERE identifier = ?").get(phone)) {
+    return bad(res, "This number is already registered. Please log in.", 409);
+  }
+  const id = db
+    .prepare("INSERT INTO users (name, identifier, password_hash, role) VALUES (?, ?, ?, 'customer')")
+    .run(name, phone, bcrypt.hashSync(password, 10)).lastInsertRowid;
+  const user = db.prepare("SELECT id, name, identifier, role FROM users WHERE id = ?").get(id);
+  setLogin(res, user);
+  res.status(201).json({ user: publicUser(user) });
+});
+
+app.post("/api/auth/login", authLimiter, (req, res) => {
+  const raw = str(req.body.identifier, 40);
+  const password = typeof req.body.password === "string" ? req.body.password : "";
+  if (!raw || !password) return bad(res, "Enter your mobile number (or admin username) and password");
+  // customers log in with phone, the owner with a username
+  const ident = normPhone(raw) || raw.toLowerCase();
+  const row = db.prepare("SELECT * FROM users WHERE identifier = ?").get(ident);
+  // compare even when the user is missing, so response time doesn't reveal which numbers exist
+  const hash = row ? row.password_hash : "$2a$10$invalidinvalidinvalidinvalidinvalidinvalidinvalidinv";
+  const ok = bcrypt.compareSync(password, hash);
+  if (!row || !ok) return bad(res, "Wrong number or password", 401);
+  setLogin(res, row);
+  res.json({ user: publicUser(row) });
+});
+
+
+// ---------- OTP login (mobile number) ----------
+// SMS_PROVIDER = fast2sms | twilio  -> real SMS.  Empty -> TEST MODE: the code is printed in this
+// window and shown on the login page, so you can try everything without an SMS account.
+const SMS_PROVIDER = (process.env.SMS_PROVIDER || "").toLowerCase();
+const OTP_TEST_MODE = !SMS_PROVIDER && String(process.env.OTP_SHOW_ON_SCREEN).toLowerCase() !== "false";
+const OTP_TTL_MS = 5 * 60 * 1000;
+const OTP_RESEND_MS = 30 * 1000;
+const OTP_MAX_TRIES = 5;
+const OTP_MAX_PER_HOUR = 6;
+if (!SMS_PROVIDER) {
+  console.warn("OTP: no SMS_PROVIDER set -> TEST MODE (codes are shown on screen). Set SMS_PROVIDER before real customers use it.");
+}
+
+const otpHash = (phone, code) => crypto.createHmac("sha256", SECRET).update(phone + ":" + code).digest("hex");
+
+async function sendSms(phone, code) {
+  const text = `${code} is your ${getSettings().restaurant} login code. Valid for 5 minutes. Do not share it.`;
+  if (SMS_PROVIDER === "fast2sms") {
+    const r = await fetch("https://www.fast2sms.com/dev/bulkV2", {
+      method: "POST",
+      headers: { authorization: process.env.FAST2SMS_KEY || "", "Content-Type": "application/json" },
+      body: JSON.stringify({ route: "otp", variables_values: code, numbers: phone }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.return !== true) throw new Error("Fast2SMS: " + (j.message || r.status));
+    return;
+  }
+  if (SMS_PROVIDER === "twilio") {
+    const sid = process.env.TWILIO_SID || "", tok = process.env.TWILIO_TOKEN || "";
+    const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`, {
+      method: "POST",
+      headers: {
+        Authorization: "Basic " + Buffer.from(sid + ":" + tok).toString("base64"),
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ To: "+91" + phone, From: process.env.TWILIO_FROM || "", Body: text }).toString(),
+    });
+    if (!r.ok) throw new Error("Twilio: HTTP " + r.status);
+    return;
+  }
+  throw new Error("Unknown SMS_PROVIDER");
+}
+
+const otpIpLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many attempts. Try again in a few minutes." },
+});
+
+app.post("/api/auth/otp/send", otpIpLimiter, async (req, res) => {
+  const phone = normPhone(req.body.phone);
+  if (!phone) return bad(res, "Enter a valid 10-digit mobile number");
+  const existing = db.prepare("SELECT role FROM users WHERE identifier = ?").get(phone);
+  if (existing && existing.role === "admin") return bad(res, "This account logs in with a password", 400);
+
+  const now = Date.now();
+  const prev = db.prepare("SELECT * FROM otps WHERE phone = ?").get(phone);
+  if (prev && now - prev.last_sent < OTP_RESEND_MS) {
+    return bad(res, `Please wait ${Math.ceil((OTP_RESEND_MS - (now - prev.last_sent)) / 1000)}s before asking for a new code`, 429);
+  }
+  let hourStart = now, hourCount = 1;
+  if (prev && now - prev.hour_start < 3600 * 1000) {
+    if (prev.hour_count >= OTP_MAX_PER_HOUR) return bad(res, "Too many codes requested. Try again in an hour.", 429);
+    hourStart = prev.hour_start;
+    hourCount = prev.hour_count + 1;
+  }
+
+  const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+  try {
+    if (SMS_PROVIDER) await sendSms(phone, code);
+    else console.log(`\n  OTP for ${phone}: ${code}   (test mode)\n`);
+  } catch (e) {
+    console.error("SMS failed:", e.message);
+    return bad(res, "Could not send the SMS right now. Please try again.", 502);
+  }
+  db.prepare(
+    `INSERT INTO otps (phone, code_hash, expires_at, attempts, last_sent, hour_start, hour_count)
+     VALUES (?, ?, ?, 0, ?, ?, ?)
+     ON CONFLICT(phone) DO UPDATE SET code_hash = excluded.code_hash, expires_at = excluded.expires_at,
+       attempts = 0, last_sent = excluded.last_sent, hour_start = excluded.hour_start, hour_count = excluded.hour_count`
+  ).run(phone, otpHash(phone, code), now + OTP_TTL_MS, now, hourStart, hourCount);
+  res.json({ ok: true, resendIn: OTP_RESEND_MS / 1000, ...(OTP_TEST_MODE ? { testCode: code } : {}) });
+});
+
+app.post("/api/auth/otp/verify", otpIpLimiter, (req, res) => {
+  const phone = normPhone(req.body.phone);
+  const code = str(req.body.code, 10).replace(/\D/g, "");
+  if (!phone || code.length !== 6) return bad(res, "Enter the 6-digit code");
+  const row = db.prepare("SELECT * FROM otps WHERE phone = ?").get(phone);
+  if (!row || Date.now() > row.expires_at) return bad(res, "This code has expired. Please ask for a new one.", 401);
+  if (row.attempts >= OTP_MAX_TRIES) {
+    db.prepare("DELETE FROM otps WHERE phone = ?").run(phone);
+    return bad(res, "Too many wrong tries. Please ask for a new code.", 429);
+  }
+  const ok = crypto.timingSafeEqual(Buffer.from(otpHash(phone, code)), Buffer.from(row.code_hash));
+  if (!ok) {
+    db.prepare("UPDATE otps SET attempts = attempts + 1 WHERE phone = ?").run(phone);
+    return bad(res, "Wrong code. Please check and try again.", 401);
+  }
+  db.prepare("DELETE FROM otps WHERE phone = ?").run(phone);
+
+  let user = db.prepare("SELECT id, name, identifier, role FROM users WHERE identifier = ?").get(phone);
+  if (user && user.role === "admin") return bad(res, "This account logs in with a password", 400);
+  if (!user) {
+    const name = str(req.body.name, 60) || "Guest " + phone.slice(-4);
+    // OTP-only account: nobody knows this random password, so only OTP can open it
+    const id = db
+      .prepare("INSERT INTO users (name, identifier, password_hash, role) VALUES (?, ?, ?, 'customer')")
+      .run(name, phone, bcrypt.hashSync(crypto.randomBytes(24).toString("hex"), 10)).lastInsertRowid;
+    user = db.prepare("SELECT id, name, identifier, role FROM users WHERE id = ?").get(id);
+  }
+  setLogin(res, user);
+  res.json({ user: publicUser(user) });
+});
+
+app.post("/api/auth/logout", (_req, res) => {
+  res.clearCookie(COOKIE_NAME, { path: "/" });
+  res.json({ ok: true });
+});
+
+app.get("/api/auth/me", (req, res) => {
+  res.json({ user: req.user ? publicUser(req.user) : null });
+});
+
+// ---------- public menu ----------
+function loadMenu(includeUnavailable = true) {
+  const cats = db.prepare("SELECT id, name, emoji FROM categories ORDER BY position, id").all();
+  const items = db
+    .prepare(
+      "SELECT id, category_id, name, description, price, veg, available FROM items ORDER BY position, id"
+    )
+    .all();
+  return cats.map((c) => ({
+    ...c,
+    items: items
+      .filter((i) => i.category_id === c.id && (includeUnavailable || i.available))
+      .map((i) => ({ ...i, veg: !!i.veg, available: !!i.available })),
+  }));
+}
+
+app.get("/api/menu", (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  // hide categories that have no items at all
+  res.json({ categories: loadMenu(true).filter((c) => c.items.length) });
+});
+
+// ---------- orders ----------
+function ordersWithItems(rows) {
+  if (!rows.length) return [];
+  const ids = rows.map((r) => r.id);
+  const items = db
+    .prepare(
+      `SELECT order_id, name, price, qty FROM order_items WHERE order_id IN (${ids.map(() => "?").join(",")}) ORDER BY id`
+    )
+    .all(...ids);
+  return rows.map((r) => ({ ...r, items: items.filter((i) => i.order_id === r.id) }));
+}
+
+app.post("/api/orders", orderLimiter, (req, res) => {
+  if (REQUIRE_LOGIN && !req.user) return bad(res, "Please log in to place an order", 401);
+
+  const table = str(req.body.table, 4);
+  if (!/^[A-Za-z0-9]{1,4}$/.test(table)) return bad(res, "Enter a valid table number");
+  const note = str(req.body.note, 200);
+  const S = getSettings();
+  const method = str(req.body.payment_method, 10) || "cash";
+  if (!["cash", "upi"].includes(method) || (method === "upi" && !S.upi_id)) return bad(res, "Choose a valid payment method");
+  const payRef = method === "upi" ? str(req.body.payment_ref, 40).replace(/[^A-Za-z0-9 _.-]/g, "") : "";
+
+  if (!Array.isArray(req.body.items) || !req.body.items.length) return bad(res, "Your order is empty");
+  if (req.body.items.length > 60) return bad(res, "Too many different items in one order");
+
+  const wanted = new Map();
+  for (const line of req.body.items) {
+    const id = Number(line && line.id);
+    const qty = Number(line && line.qty);
+    if (!isInt(id) || !isInt(qty) || qty < 1 || qty > 50) return bad(res, "Invalid item in order");
+    wanted.set(id, (wanted.get(id) || 0) + qty);
+  }
+
+  const ids = [...wanted.keys()];
+  const found = db
+    .prepare(`SELECT id, name, price, available FROM items WHERE id IN (${ids.map(() => "?").join(",")})`)
+    .all(...ids);
+  if (found.length !== ids.length) return bad(res, "Some items are no longer on the menu. Please refresh.", 409);
+  const soldOut = found.filter((i) => !i.available);
+  if (soldOut.length) {
+    return bad(res, "Sold out: " + soldOut.map((i) => i.name).join(", ") + ". Please remove and try again.", 409);
+  }
+
+  // prices always come from the database, never from the browser
+  let total = 0;
+  const lines = found.map((i) => {
+    const qty = wanted.get(i.id);
+    total += i.price * qty;
+    return { item_id: i.id, name: i.name, price: i.price, qty };
+  });
+
+  const customer = req.user && req.user.role === "customer" ? req.user.name : "";
+  const phone = normPhone(req.body.phone) || (req.user && req.user.role === "customer" ? normPhone(req.user.identifier) : null) || "";
+  const orderId = db.transaction(() => {
+    const oid = db
+      .prepare("INSERT INTO orders (table_no, user_id, customer, phone, note, total, payment_method, payment_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(table, req.user ? req.user.id : null, customer, phone, note, total, method, payRef).lastInsertRowid;
+    const ins = db.prepare("INSERT INTO order_items (order_id, item_id, name, price, qty) VALUES (?, ?, ?, ?, ?)");
+    lines.forEach((l) => ins.run(oid, l.item_id, l.name, l.price, l.qty));
+    return oid;
+  })();
+
+  const msg =
+    `*New order #${orderId} - ${S.restaurant}*\n` +
+    `Table: *${table}*\n` +
+    (customer ? `Name: ${customer}\n` : "") +
+    (phone ? `Phone: ${phone}\n` : "") +
+    "\n" +
+    lines.map((l, n) => `${n + 1}. ${l.name} x ${l.qty} = ${money(l.price * l.qty)}`).join("\n") +
+    `\n\n*Total: ${money(total)}*` +
+    `\nPayment: ${method === "upi" ? "UPI" + (payRef ? " (ref " + payRef + ")" : " (paid or paying now)") : "Cash at counter"}` +
+    (note ? `\nNote: ${note}` : "");
+
+  res.status(201).json({
+    id: orderId,
+    total,
+    waUrl: `https://wa.me/${S.whatsapp}?text=${encodeURIComponent(msg)}`,
+  });
+});
+
+app.get("/api/my-orders", requireAuth, (req, res) => {
+  const rows = db
+    .prepare(
+      "SELECT id, table_no, note, total, status, payment_method, created_at FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 30"
+    )
+    .all(req.user.id);
+  res.json({ orders: ordersWithItems(rows) });
+});
+
+// ---------- admin: orders ----------
+const STATUSES = ["new", "preparing", "served", "paid", "cancelled"];
+
+app.get("/api/admin/orders", requireAdmin, (req, res) => {
+  const view = req.query.view === "closed" ? "closed" : "active";
+  const where = view === "closed" ? "status IN ('paid','cancelled')" : "status IN ('new','preparing','served')";
+  const order = view === "closed" ? "id DESC LIMIT 100" : "id ASC";
+  const rows = db
+    .prepare(
+      `SELECT id, table_no, customer, phone, note, total, status, payment_method, payment_ref, created_at, updated_at FROM orders WHERE ${where} ORDER BY ${order}`
+    )
+    .all();
+  const counts = db.prepare("SELECT status, COUNT(*) AS n FROM orders GROUP BY status").all();
+  res.set("Cache-Control", "no-store");
+  res.json({ orders: ordersWithItems(rows), counts: Object.fromEntries(counts.map((c) => [c.status, c.n])) });
+});
+
+app.patch("/api/admin/orders/:id", requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const status = str(req.body.status, 20);
+  if (!isInt(id) || !STATUSES.includes(status)) return bad(res, "Invalid status");
+  const r = db.prepare("UPDATE orders SET status = ?, updated_at = datetime('now') WHERE id = ?").run(status, id);
+  if (!r.changes) return bad(res, "Order not found", 404);
+  res.json({ ok: true });
+});
+
+// ---------- admin: payments (UPI / cash transactions) ----------
+app.get("/api/admin/payments", requireAdmin, (req, res) => {
+  const m = ["upi", "cash"].includes(req.query.method) ? req.query.method : "";
+  const rows = db
+    .prepare(
+      `SELECT id, table_no, customer, phone, total, status, payment_method, payment_ref, created_at FROM orders
+       WHERE status != 'cancelled' ${m ? "AND payment_method = ?" : ""} ORDER BY id DESC LIMIT 200`
+    )
+    .all(...(m ? [m] : []));
+  const summary = db
+    .prepare(
+      `SELECT payment_method AS method, COUNT(*) AS n,
+        COALESCE(SUM(CASE WHEN status = 'paid' THEN total END), 0) AS received,
+        COALESCE(SUM(CASE WHEN status != 'paid' THEN total END), 0) AS pending
+       FROM orders WHERE status != 'cancelled' GROUP BY payment_method`
+    )
+    .all();
+  res.set("Cache-Control", "no-store");
+  res.json({ rows, summary });
+});
+
+// ---------- admin: overview, customers, settings, export ----------
+app.get("/api/admin/stats", requireAdmin, (_req, res) => {
+  const localDay = `date(created_at, '+${TZ_MIN} minutes')`;
+  const one = (sql, ...a) => db.prepare(sql).get(...a);
+  const today = one(`SELECT date('now', '+${TZ_MIN} minutes') AS d`).d;
+  const days = db
+    .prepare(
+      `SELECT ${localDay} AS d, COUNT(*) AS n, COALESCE(SUM(CASE WHEN status = 'paid' THEN total END), 0) AS s
+       FROM orders WHERE status != 'cancelled' AND created_at >= datetime('now', '-9 days') GROUP BY d`
+    )
+    .all();
+  const last7 = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = one(`SELECT date('now', '+${TZ_MIN} minutes', '-${i} days') AS d`).d;
+    const row = days.find((x) => x.d === d);
+    last7.push({ date: d, orders: row ? row.n : 0, sales: row ? row.s : 0 });
+  }
+  const pending = one("SELECT COUNT(*) AS n, COALESCE(SUM(total), 0) AS s FROM orders WHERE status IN ('new','preparing','served')");
+  const paid = one("SELECT COUNT(*) AS n, COALESCE(SUM(total), 0) AS s FROM orders WHERE status = 'paid'");
+  res.set("Cache-Control", "no-store");
+  res.json({
+    today_orders: one(`SELECT COUNT(*) AS n FROM orders WHERE status != 'cancelled' AND ${localDay} = ?`, today).n,
+    today_sales: one(`SELECT COALESCE(SUM(total), 0) AS s FROM orders WHERE status = 'paid' AND ${localDay} = ?`, today).s,
+    pending_orders: pending.n,
+    pending_amount: pending.s,
+    paid_orders: paid.n,
+    all_time_sales: paid.s,
+    customers: one("SELECT COUNT(*) AS n FROM users WHERE role = 'customer'").n,
+    menu_items: one("SELECT COUNT(*) AS n FROM items").n,
+    by_method: db.prepare("SELECT payment_method AS method, COUNT(*) AS orders, COALESCE(SUM(total), 0) AS amount FROM orders WHERE status = 'paid' GROUP BY payment_method").all(),
+    top_items: db
+      .prepare(
+        `SELECT oi.name, SUM(oi.qty) AS qty, SUM(oi.qty * oi.price) AS amount FROM order_items oi
+         JOIN orders o ON o.id = oi.order_id WHERE o.status != 'cancelled' AND o.created_at >= datetime('now', '-30 days')
+         GROUP BY oi.name ORDER BY qty DESC LIMIT 5`
+      )
+      .all(),
+    last7,
+  });
+});
+
+app.get("/api/admin/customers", requireAdmin, (_req, res) => {
+  const customers = db
+    .prepare(
+      `SELECT u.id, u.name, u.identifier AS phone, u.created_at, COUNT(o.id) AS orders,
+              COALESCE(SUM(CASE WHEN o.status != 'cancelled' THEN o.total END), 0) AS spent, MAX(o.created_at) AS last_order
+       FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE u.role = 'customer'
+       GROUP BY u.id ORDER BY spent DESC, u.id DESC`
+    )
+    .all();
+  const guest = db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(total), 0) AS s FROM orders WHERE user_id IS NULL AND status != 'cancelled'").get();
+  res.set("Cache-Control", "no-store");
+  res.json({ customers, guest });
+});
+
+app.get("/api/admin/settings", requireAdmin, (_req, res) => res.json(getSettings()));
+
+app.put("/api/admin/settings", requireAdmin, (req, res) => {
+  const restaurant = str(req.body.restaurant, 40);
+  let wa = String(req.body.whatsapp || "").replace(/\D/g, "");
+  if (wa.length === 10) wa = "91" + wa;
+  const upi = str(req.body.upi_id, 60);
+  const upiName = str(req.body.upi_name, 40);
+  if (!restaurant) return bad(res, "Enter the restaurant name");
+  if (!/^\d{11,15}$/.test(wa)) return bad(res, "Enter the WhatsApp number (10 digits, or with country code)");
+  if (upi && !/^[A-Za-z0-9._-]{2,}@[A-Za-z][A-Za-z0-9.-]{1,}$/.test(upi)) return bad(res, "UPI ID looks wrong. It should look like name@bank");
+  setSetting("restaurant", restaurant);
+  setSetting("whatsapp", wa);
+  setSetting("upi_id", upi);
+  setSetting("upi_name", upiName || restaurant);
+  res.json(getSettings());
+});
+
+app.post("/api/admin/password", requireAdmin, (req, res) => {
+  const cur = typeof req.body.current === "string" ? req.body.current : "";
+  const next = typeof req.body.next === "string" ? req.body.next : "";
+  const row = db.prepare("SELECT password_hash FROM users WHERE id = ?").get(req.user.id);
+  if (!bcrypt.compareSync(cur, row.password_hash)) return bad(res, "Current password is wrong", 401);
+  if (next.length < 8 || next.length > 100) return bad(res, "New password must be at least 8 characters");
+  db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(bcrypt.hashSync(next, 10), req.user.id);
+  res.json({ ok: true });
+});
+
+function csvCell(v) {
+  v = String(v == null ? "" : v);
+  if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; // stops spreadsheet formula injection
+  return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+}
+const EXPORTS = {
+  orders: `SELECT o.id AS order_no, o.created_at, o.table_no AS "table", o.customer, o.phone, o.status, o.payment_method, o.payment_ref, o.total,
+           (SELECT group_concat(name || ' x' || qty, '; ') FROM order_items WHERE order_id = o.id) AS items, o.note FROM orders o ORDER BY o.id`,
+  customers: `SELECT u.name, u.identifier AS phone, u.created_at AS joined, COUNT(o.id) AS orders,
+              COALESCE(SUM(CASE WHEN o.status != 'cancelled' THEN o.total END), 0) AS spent
+              FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE u.role = 'customer' GROUP BY u.id ORDER BY u.id`,
+  menu: `SELECT c.name AS category, i.name, i.description, i.price, CASE i.veg WHEN 1 THEN 'veg' ELSE 'non-veg' END AS type,
+         CASE i.available WHEN 1 THEN 'yes' ELSE 'no' END AS available FROM items i JOIN categories c ON c.id = i.category_id ORDER BY c.position, i.position`,
+};
+app.get("/api/admin/export/:name", requireAdmin, (req, res) => {
+  const sql = EXPORTS[req.params.name];
+  if (!sql) return bad(res, "Unknown export", 404);
+  const rows = db.prepare(sql).all();
+  const cols = rows.length ? Object.keys(rows[0]) : [];
+  const csv = [cols.join(",")].concat(rows.map((r) => cols.map((c) => csvCell(r[c])).join(","))).join("\n");
+  res.type("text/csv").send("﻿" + csv);
+});
+
+// ---------- admin: menu ----------
+app.get("/api/admin/menu", requireAdmin, (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.json({ categories: loadMenu(true) });
+});
+
+app.post("/api/admin/categories", requireAdmin, (req, res) => {
+  const name = str(req.body.name, 40);
+  const emoji = str(req.body.emoji, 8);
+  if (!name) return bad(res, "Category name is required");
+  const pos = db.prepare("SELECT COALESCE(MAX(position), -1) + 1 AS p FROM categories").get().p;
+  const id = db.prepare("INSERT INTO categories (name, emoji, position) VALUES (?, ?, ?)").run(name, emoji, pos).lastInsertRowid;
+  res.status(201).json({ id });
+});
+
+app.patch("/api/admin/categories/:id", requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const cur = db.prepare("SELECT * FROM categories WHERE id = ?").get(id);
+  if (!cur) return bad(res, "Category not found", 404);
+  const name = req.body.name !== undefined ? str(req.body.name, 40) : cur.name;
+  const emoji = req.body.emoji !== undefined ? str(req.body.emoji, 8) : cur.emoji;
+  if (!name) return bad(res, "Category name is required");
+  db.prepare("UPDATE categories SET name = ?, emoji = ? WHERE id = ?").run(name, emoji, id);
+  res.json({ ok: true });
+});
+
+app.delete("/api/admin/categories/:id", requireAdmin, (req, res) => {
+  db.prepare("DELETE FROM categories WHERE id = ?").run(Number(req.params.id));
+  res.json({ ok: true });
+});
+
+function readItemFields(body, cur) {
+  const f = {
+    category_id: body.category_id !== undefined ? Number(body.category_id) : cur.category_id,
+    name: body.name !== undefined ? str(body.name, 80) : cur.name,
+    description: body.description !== undefined ? str(body.description, 160) : cur.description,
+    price: body.price !== undefined ? Number(body.price) : cur.price,
+    veg: body.veg !== undefined ? (body.veg ? 1 : 0) : cur.veg,
+    available: body.available !== undefined ? (body.available ? 1 : 0) : cur.available,
+  };
+  if (!f.name) return { error: "Item name is required" };
+  if (!isInt(f.price) || f.price < 0 || f.price > 100000) return { error: "Price must be a whole number in rupees" };
+  if (!isInt(f.category_id) || !db.prepare("SELECT 1 FROM categories WHERE id = ?").get(f.category_id)) {
+    return { error: "Choose a valid category" };
+  }
+  return { f };
+}
+
+app.post("/api/admin/items", requireAdmin, (req, res) => {
+  const blank = { category_id: null, name: "", description: "", price: 0, veg: 1, available: 1 };
+  const { f, error } = readItemFields(req.body, blank);
+  if (error) return bad(res, error);
+  const pos = db.prepare("SELECT COALESCE(MAX(position), -1) + 1 AS p FROM items WHERE category_id = ?").get(f.category_id).p;
+  const id = db
+    .prepare(
+      "INSERT INTO items (category_id, name, description, price, veg, available, position) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    )
+    .run(f.category_id, f.name, f.description, f.price, f.veg, f.available, pos).lastInsertRowid;
+  res.status(201).json({ id });
+});
+
+app.patch("/api/admin/items/:id", requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const cur = db.prepare("SELECT * FROM items WHERE id = ?").get(id);
+  if (!cur) return bad(res, "Item not found", 404);
+  const { f, error } = readItemFields(req.body, cur);
+  if (error) return bad(res, error);
+  db.prepare(
+    "UPDATE items SET category_id = ?, name = ?, description = ?, price = ?, veg = ?, available = ? WHERE id = ?"
+  ).run(f.category_id, f.name, f.description, f.price, f.veg, f.available, id);
+  res.json({ ok: true });
+});
+
+app.delete("/api/admin/items/:id", requireAdmin, (req, res) => {
+  db.prepare("DELETE FROM items WHERE id = ?").run(Number(req.params.id));
+  res.json({ ok: true });
+});
+
+// ---------- pages ----------
+// the dashboard page itself is only served to a logged-in admin
+app.get("/admin.html", (req, res) => {
+  if (!req.user || req.user.role !== "admin") return res.redirect("/login.html?next=/admin.html");
+  res.sendFile(path.join(__dirname, "public", "admin.html"));
+});
+app.get("/admin", (_req, res) => res.redirect("/admin.html"));
+
+app.use(express.static(path.join(__dirname, "public"), { index: "index.html", extensions: ["html"] }));
+
+app.use("/api", (_req, res) => bad(res, "Not found", 404));
+
+// eslint-disable-next-line no-unused-vars
+app.use((err, _req, res, _next) => {
+  if (err.type === "entity.parse.failed") return bad(res, "Invalid request");
+  console.error(err);
+  bad(res, "Something went wrong", 500);
+});
+
+app.listen(PORT, () => {
+  console.log(`${RESTAURANT} running on http://localhost:${PORT}`);
+  console.log(`  Menu:   http://localhost:${PORT}/?table=5`);
+  console.log(`  Admin:  http://localhost:${PORT}/admin`);
+});
