@@ -208,7 +208,7 @@
     $("cartCount").textContent = count + (count === 1 ? " item" : " items");
     $("cartTotal").textContent = money(sum);
     $("sheetTotal").textContent = money(sum);
-    if ($("sheet").classList.contains("show") && payMethod() === "upi") refreshPay();
+    if ($("sheet").classList.contains("show")) refreshPay();
     $("cartBar").classList.toggle("show", count > 0);
     if (animate) {
       const bar = $("cartBar");
@@ -227,14 +227,23 @@
     for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (q.isDark(r, c)) d += `M${(c + m) * cell} ${(r + m) * cell}h${cell}v${cell}h-${cell}z`;
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" role="img" aria-label="UPI QR code"><rect width="${size}" height="${size}" fill="#fff"/><path d="${d}" fill="#000"/></svg>`;
   }
+  const payOnline = () => !!(config.payments && config.payments.online) && payMethod() === "upi";
+  function setLabel() {
+    if (sending) return;
+    $("waLabel").textContent = config.requireLogin && !user ? "Log in to order"
+      : payOnline() ? "Pay " + money(totals().sum) + " & order"
+      : config.autoWhatsApp ? "Place order" : "Order on WhatsApp";
+  }
   const payMethod = () => { const r = document.querySelector('input[name="pm"]:checked'); return r && !$("payBox").hidden ? r.value : "cash"; };
   function refreshPay() {
     const p = config.payments;
-    $("payBox").hidden = !(p && p.upi);
-    if (!p || !p.upi) return;
+    $("payBox").hidden = !(p && (p.upi || p.online));
+    setLabel();
+    if (!p || !(p.upi || p.online)) return;
+    if (p.online) $("upiLabel").textContent = "📲 Pay online now (UPI QR, GPay, PhonePe)";
     const upi = payMethod() === "upi";
-    $("upiBox").hidden = !upi;
-    if (!upi) return;
+    $("upiBox").hidden = !upi || p.online; // the manual UPI box is only used without online payment
+    if (!upi || p.online) return;
     const { sum } = totals();
     const tbl = table || $("tableInput").value.trim();
     const link = `upi://pay?pa=${encodeURIComponent(p.upiId)}&pn=${encodeURIComponent(p.upiName)}&am=${sum.toFixed(2)}&cu=INR&tn=${encodeURIComponent("Table " + (tbl || "?"))}`;
@@ -270,7 +279,7 @@
     renderSheet();
     $("orderErr").textContent = "";
     $("tableRow").classList.toggle("show", !table);
-    $("waLabel").textContent = config.requireLogin && !user ? "Log in to order" : "Order on WhatsApp";
+    setLabel();
     refreshPay();
     $("overlay").classList.add("show");
     $("sheet").classList.add("show");
@@ -311,23 +320,21 @@
     btn.disabled = true;
     $("waLabel").textContent = "Sending…";
     $("orderErr").textContent = "";
+    const body = {
+      table: tbl,
+      note: $("note").value.trim(),
+      phone: $("phoneInput").value.trim(),
+      payment_method: payMethod(),
+      payment_ref: payMethod() === "upi" ? $("upiRef").value.trim() : "",
+      items: Object.keys(cart).map((id) => ({ id: Number(id), qty: cart[id] })),
+    };
     try {
-      const data = await api("/api/orders", {
-        method: "POST",
-        body: JSON.stringify({
-          table: tbl,
-          note: $("note").value.trim(),
-          phone: $("phoneInput").value.trim(),
-          payment_method: payMethod(),
-          payment_ref: payMethod() === "upi" ? $("upiRef").value.trim() : "",
-          items: Object.keys(cart).map((id) => ({ id: Number(id), qty: cart[id] })),
-        }),
-      });
-      Object.keys(cart).forEach((k) => delete cart[k]);
-      $("note").value = ""; $("upiRef").value = "";
-      try { sessionStorage.setItem("vd_last_order", String(data.id)); } catch (_) {}
-      toast("Order #" + data.id + " placed. Opening WhatsApp…");
-      window.location.href = data.waUrl; // same-tab navigation is not blocked by phone browsers
+      if (payOnline()) {
+        const start = await api("/api/pay/start", { method: "POST", body: JSON.stringify(body) });
+        await openCheckout(start); // the sheet stays busy until payment succeeds or is closed
+      } else {
+        orderDone(await api("/api/orders", { method: "POST", body: JSON.stringify(body) }));
+      }
     } catch (e) {
       if (e.status === 401) { location.href = "login.html?next=" + encodeURIComponent(location.pathname + location.search); return; }
       $("orderErr").textContent = e.message;
@@ -335,9 +342,54 @@
     } finally {
       sending = false;
       btn.disabled = false;
-      $("waLabel").textContent = "Order on WhatsApp";
+      setLabel();
     }
   });
+
+  function orderDone(data) {
+    Object.keys(cart).forEach((k) => delete cart[k]);
+    $("note").value = ""; $("upiRef").value = "";
+    try { sessionStorage.setItem("vd_last_order", String(data.id)); } catch (_) {}
+    Object.keys(byId).forEach((id) => renderCtrl(id));
+    updateBar(false);
+    if (data.sent) return toast("Order #" + data.id + " sent to the restaurant ✓");
+    toast("Order #" + data.id + " placed. Opening WhatsApp…");
+    window.location.href = data.waUrl; // same-tab navigation is not blocked by phone browsers
+  }
+
+  function loadCheckoutScript() {
+    if (window.Razorpay) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = "https://checkout.razorpay.com/v1/checkout.js";
+      s.onload = resolve;
+      s.onerror = () => { s.remove(); reject(new Error("Could not open the payment page. Check your connection.")); };
+      document.head.appendChild(s);
+    });
+  }
+
+  async function openCheckout(start) {
+    await loadCheckoutScript();
+    await new Promise((resolve, reject) => {
+      new window.Razorpay({
+        key: start.key,
+        order_id: start.orderId,
+        amount: start.amount,
+        currency: "INR",
+        name: start.name,
+        prefill: start.phone ? { contact: "+91" + start.phone } : {},
+        theme: { color: "#1c1210" },
+        handler: async (r) => {
+          $("waLabel").textContent = "Confirming payment…";
+          try {
+            orderDone(await api("/api/pay/verify", { method: "POST", body: JSON.stringify(r) }));
+            resolve();
+          } catch (e) { reject(e); }
+        },
+        modal: { ondismiss: () => reject(new Error("Payment not completed. Your order has not been sent.")) },
+      }).open();
+    });
+  }
 
   // ---------- load ----------
   async function loadMenu() {

@@ -129,15 +129,16 @@
       const NEXT = { new: ["preparing", "Start preparing"], preparing: ["served", "Mark served"], served: ["paid", "Mark paid"] };
 
       function orderCard(o, fresh) {
-        const nxt = NEXT[o.status];
+        const nxt = o.prepaid && o.status === "served" ? ["paid", "Close order"] : NEXT[o.status];
         return `<article class="ocard${fresh ? " fresh" : ""}">
           <div class="ohead">
             <div><div class="otable">Table ${esc(o.table_no)}</div>
               <div class="ometa">#${o.id} · ${when(o.created_at)}${o.customer ? " · " + esc(o.customer) : ""}</div></div>
-            <span><span class="pill ${o.status}">${o.status}</span><span class="pill pay">${o.payment_method === "upi" ? "UPI" : "Cash"}</span></span>
+            <span><span class="pill ${o.status}">${o.status}</span><span class="pill pay">${o.prepaid ? "PAID online" : o.payment_method === "upi" ? "UPI" : "Cash"}</span></span>
           </div>
           <ul class="olines">${o.items.map((i) => `<li><span>${esc(i.name)} × ${i.qty}</span><span>${money(i.price * i.qty)}</span></li>`).join("")}</ul>
-          ${o.payment_ref ? `<p class="onote">UPI ref: ${esc(o.payment_ref)}</p>` : ""}
+          ${o.payment_ref ? `<p class="onote">${o.prepaid ? "Payment ID" : "UPI ref"}: ${esc(o.payment_ref)}</p>` : ""}
+          ${o.wa_status === "failed" ? `<p class="onote">⚠️ WhatsApp alert was not sent for this order</p>` : ""}
           ${o.note ? `<p class="onote">Note: ${esc(o.note)}</p>` : ""}
           <div class="ofoot">
             <b>${money(o.total)}</b>
@@ -215,6 +216,9 @@
           return;
         }
         const st = e.target.closest("[data-st]");
+          // cancelling does not return money that was paid online
+          if (st && st.dataset.st === "cancelled" && st.closest("article, .ocard")?.textContent.includes("PAID online") &&
+              !confirm("This order was paid online. Cancel it anyway? You must refund it from the Razorpay dashboard.")) return;
         if (st) {
           try {
             await api("/api/admin/orders/" + st.dataset.id, "PATCH", { status: st.dataset.st });
@@ -490,9 +494,9 @@
           ${d.rows.length ? d.rows.map((o) => `<div class="arow"><div style="min-width:0">
               <div class="nm">Table ${esc(o.table_no)} · #${o.id} <span class="pill pay">${o.payment_method === "upi" ? "UPI" : "Cash"}</span> <span class="pill ${o.status}">${o.status}</span></div>
               <div class="ds">${when(o.created_at)}${o.customer ? " · " + esc(o.customer) : ""}${o.phone ? " · " + esc(o.phone) : ""}</div>
-              ${o.payment_method === "upi" ? `<div class="ds">UPI ref: ${o.payment_ref ? esc(o.payment_ref) : "not entered"}</div>` : ""}
+              ${o.payment_method === "upi" ? `<div class="ds">${o.prepaid ? "Payment ID" : "UPI ref"}: ${o.payment_ref ? esc(o.payment_ref) : "not entered"}</div>` : ""}
             </div><div style="text-align:right;flex:none"><div class="pr">${money(o.total)}</div>
-              ${o.status !== "paid" ? `<button class="small add" type="button" data-pay="${o.id}">Mark paid</button>` : ""}</div></div>`).join("")
+              ${o.status !== "paid" && !o.prepaid ? `<button class="small add" type="button" data-pay="${o.id}">Mark paid</button>` : o.prepaid ? `<span class="ds">Paid online</span>` : ""}</div></div>`).join("")
             : '<p class="state-msg">No payments yet.</p>'}`;
       }
 

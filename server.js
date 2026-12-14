@@ -8,6 +8,7 @@ const rateLimit = require("express-rate-limit");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const { db, DATA_DIR } = require("./db");
+const pay = require("./integrations");
 
 const PORT = Number(process.env.PORT) || 3000;
 const WHATSAPP_NUMBER = (process.env.WHATSAPP_NUMBER || "919019934781").replace(/\D/g, "");
@@ -30,7 +31,8 @@ const SECRET = loadSecret();
 const app = express();
 if (process.env.TRUST_PROXY) app.set("trust proxy", Number(process.env.TRUST_PROXY) || 1);
 app.disable("x-powered-by");
-app.use(express.json({ limit: "50kb" }));
+// the raw bytes are kept for the payment webhook, whose signature is checked against them
+app.use(express.json({ limit: "50kb", verify: (req, _res, buf) => { if (req.originalUrl === "/api/pay/webhook") req.rawBody = buf; } }));
 app.use(cookieParser());
 app.use((req, res, next) => {
   res.set({
@@ -130,7 +132,8 @@ app.get("/api/config", (_req, res) => {
     restaurant: s.restaurant,
     requireLogin: REQUIRE_LOGIN,
     otp: { testMode: OTP_TEST_MODE },
-    payments: { cash: true, upi: !!s.upi_id, upiId: s.upi_id, upiName: s.upi_name },
+    payments: { cash: true, upi: !!s.upi_id, upiId: s.upi_id, upiName: s.upi_name, online: pay.RAZORPAY_ON() },
+    autoWhatsApp: pay.WHATSAPP_API_ON(),
   });
 });
 
@@ -170,7 +173,7 @@ app.post("/api/auth/login", authLimiter, (req, res) => {
 
 
 // ---------- OTP login (mobile number) ----------
-// SMS_PROVIDER = fast2sms | twilio  -> real SMS.  Empty -> TEST MODE: the code is printed in this
+// SMS_PROVIDER = msg91 | fast2sms | twilio  -> real SMS.  Empty -> TEST MODE: the code is printed in this
 // window and shown on the login page, so you can try everything without an SMS account.
 const SMS_PROVIDER = (process.env.SMS_PROVIDER || "").toLowerCase();
 const OTP_TEST_MODE = !SMS_PROVIDER && String(process.env.OTP_SHOW_ON_SCREEN).toLowerCase() !== "false";
@@ -186,6 +189,7 @@ const otpHash = (phone, code) => crypto.createHmac("sha256", SECRET).update(phon
 
 async function sendSms(phone, code) {
   const text = `${code} is your ${getSettings().restaurant} login code. Valid for 5 minutes. Do not share it.`;
+  if (SMS_PROVIDER === "msg91") return pay.sendMsg91Otp(phone, code);
   if (SMS_PROVIDER === "fast2sms") {
     const r = await fetch("https://www.fast2sms.com/dev/bulkV2", {
       method: "POST",
@@ -329,25 +333,20 @@ function ordersWithItems(rows) {
   return rows.map((r) => ({ ...r, items: items.filter((i) => i.order_id === r.id) }));
 }
 
-app.post("/api/orders", orderLimiter, (req, res) => {
-  if (REQUIRE_LOGIN && !req.user) return bad(res, "Please log in to place an order", 401);
-
+// checks the request and works out the total; returns { error } or { order }
+function readOrder(req) {
   const table = str(req.body.table, 4);
-  if (!/^[A-Za-z0-9]{1,4}$/.test(table)) return bad(res, "Enter a valid table number");
+  if (!/^[A-Za-z0-9]{1,4}$/.test(table)) return { error: "Enter a valid table number" };
   const note = str(req.body.note, 200);
-  const S = getSettings();
-  const method = str(req.body.payment_method, 10) || "cash";
-  if (!["cash", "upi"].includes(method) || (method === "upi" && !S.upi_id)) return bad(res, "Choose a valid payment method");
-  const payRef = method === "upi" ? str(req.body.payment_ref, 40).replace(/[^A-Za-z0-9 _.-]/g, "") : "";
 
-  if (!Array.isArray(req.body.items) || !req.body.items.length) return bad(res, "Your order is empty");
-  if (req.body.items.length > 60) return bad(res, "Too many different items in one order");
+  if (!Array.isArray(req.body.items) || !req.body.items.length) return { error: "Your order is empty" };
+  if (req.body.items.length > 60) return { error: "Too many different items in one order" };
 
   const wanted = new Map();
   for (const line of req.body.items) {
     const id = Number(line && line.id);
     const qty = Number(line && line.qty);
-    if (!isInt(id) || !isInt(qty) || qty < 1 || qty > 50) return bad(res, "Invalid item in order");
+    if (!isInt(id) || !isInt(qty) || qty < 1 || qty > 50) return { error: "Invalid item in order" };
     wanted.set(id, (wanted.get(id) || 0) + qty);
   }
 
@@ -355,10 +354,10 @@ app.post("/api/orders", orderLimiter, (req, res) => {
   const found = db
     .prepare(`SELECT id, name, price, available FROM items WHERE id IN (${ids.map(() => "?").join(",")})`)
     .all(...ids);
-  if (found.length !== ids.length) return bad(res, "Some items are no longer on the menu. Please refresh.", 409);
+  if (found.length !== ids.length) return { error: "Some items are no longer on the menu. Please refresh.", code: 409 };
   const soldOut = found.filter((i) => !i.available);
   if (soldOut.length) {
-    return bad(res, "Sold out: " + soldOut.map((i) => i.name).join(", ") + ". Please remove and try again.", 409);
+    return { error: "Sold out: " + soldOut.map((i) => i.name).join(", ") + ". Please remove and try again.", code: 409 };
   }
 
   // prices always come from the database, never from the browser
@@ -371,37 +370,146 @@ app.post("/api/orders", orderLimiter, (req, res) => {
 
   const customer = req.user && req.user.role === "customer" ? req.user.name : "";
   const phone = normPhone(req.body.phone) || (req.user && req.user.role === "customer" ? normPhone(req.user.identifier) : null) || "";
-  const orderId = db.transaction(() => {
-    const oid = db
-      .prepare("INSERT INTO orders (table_no, user_id, customer, phone, note, total, payment_method, payment_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(table, req.user ? req.user.id : null, customer, phone, note, total, method, payRef).lastInsertRowid;
-    const ins = db.prepare("INSERT INTO order_items (order_id, item_id, name, price, qty) VALUES (?, ?, ?, ?, ?)");
-    lines.forEach((l) => ins.run(oid, l.item_id, l.name, l.price, l.qty));
-    return oid;
-  })();
+  return { order: { table, note, lines, total, customer, phone, user_id: req.user ? req.user.id : null } };
+}
 
+// call inside a transaction
+function insertOrder(o, method, payRef, prepaid) {
+  // the account may have been removed while an online payment was in progress
+  const userId = o.user_id && db.prepare("SELECT 1 FROM users WHERE id = ?").get(o.user_id) ? o.user_id : null;
+  const oid = Number(db
+    .prepare("INSERT INTO orders (table_no, user_id, customer, phone, note, total, payment_method, payment_ref, prepaid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .run(o.table, userId, o.customer, o.phone, o.note, o.total, method, payRef, prepaid ? 1 : 0).lastInsertRowid);
+  const ins = db.prepare("INSERT INTO order_items (order_id, item_id, name, price, qty) VALUES (?, ?, ?, ?, ?)");
+  o.lines.forEach((l) => ins.run(oid, l.item_id, l.name, l.price, l.qty));
+  return oid;
+}
+
+// the wa.me link the customer can use when the server cannot send the message itself
+function waLink(orderId) {
+  const S = getSettings();
+  const o = ordersWithItems(db.prepare("SELECT * FROM orders WHERE id = ?").all(orderId))[0];
+  const payText = o.prepaid ? "PAID online (ref " + o.payment_ref + ")"
+    : o.payment_method === "upi" ? "UPI" + (o.payment_ref ? " (ref " + o.payment_ref + ")" : " (paid or paying now)")
+    : "Cash at counter";
   const msg =
-    `*New order #${orderId} - ${S.restaurant}*\n` +
-    `Table: *${table}*\n` +
-    (customer ? `Name: ${customer}\n` : "") +
-    (phone ? `Phone: ${phone}\n` : "") +
+    `*New order #${o.id} - ${S.restaurant}*\n` +
+    `Table: *${o.table_no}*\n` +
+    (o.customer ? `Name: ${o.customer}\n` : "") +
+    (o.phone ? `Phone: ${o.phone}\n` : "") +
     "\n" +
-    lines.map((l, n) => `${n + 1}. ${l.name} x ${l.qty} = ${money(l.price * l.qty)}`).join("\n") +
-    `\n\n*Total: ${money(total)}*` +
-    `\nPayment: ${method === "upi" ? "UPI" + (payRef ? " (ref " + payRef + ")" : " (paid or paying now)") : "Cash at counter"}` +
-    (note ? `\nNote: ${note}` : "");
+    o.items.map((l, n) => `${n + 1}. ${l.name} x ${l.qty} = ${money(l.price * l.qty)}`).join("\n") +
+    `\n\n*Total: ${money(o.total)}*` +
+    `\nPayment: ${payText}` +
+    (o.note ? `\nNote: ${o.note}` : "");
+  return `https://wa.me/${S.whatsapp}?text=${encodeURIComponent(msg)}`;
+}
 
-  res.status(201).json({
-    id: orderId,
-    total,
-    waUrl: `https://wa.me/${S.whatsapp}?text=${encodeURIComponent(msg)}`,
-  });
+// sends the order to the owner; true if WhatsApp accepted it
+async function notifyOwner(orderId) {
+  if (!pay.WHATSAPP_API_ON()) return false;
+  const o = ordersWithItems(db.prepare("SELECT * FROM orders WHERE id = ?").all(orderId))[0];
+  let ok = true;
+  try {
+    await pay.sendWhatsAppOrder(getSettings().whatsapp, o);
+  } catch (e) {
+    ok = false;
+    console.error("Order #" + orderId + " - " + e.message);
+  }
+  db.prepare("UPDATE orders SET wa_status = ? WHERE id = ?").run(ok ? "sent" : "failed", orderId);
+  return ok;
+}
+
+const orderReply = (id, total, sent) => ({ id, total, sent, waUrl: sent ? null : waLink(id) });
+
+app.post("/api/orders", orderLimiter, async (req, res, next) => {
+  try {
+    if (REQUIRE_LOGIN && !req.user) return bad(res, "Please log in to place an order", 401);
+    const { order, error, code } = readOrder(req);
+    if (error) return bad(res, error, code);
+    const method = str(req.body.payment_method, 10) || "cash";
+    // with online payment switched on, UPI must go through /api/pay so that it is verified
+    const manualUpi = method === "upi" && getSettings().upi_id && !pay.RAZORPAY_ON();
+    if (method !== "cash" && !manualUpi) return bad(res, "Choose a valid payment method");
+    const payRef = method === "upi" ? str(req.body.payment_ref, 40).replace(/[^A-Za-z0-9 _.-]/g, "") : "";
+    const orderId = db.transaction(() => insertOrder(order, method, payRef, false))();
+    const sent = await notifyOwner(orderId);
+    res.status(201).json(orderReply(orderId, order.total, sent));
+  } catch (e) { next(e); }
+});
+
+// ---------- online payment (Razorpay) ----------
+app.post("/api/pay/start", orderLimiter, async (req, res, next) => {
+  try {
+    if (!pay.RAZORPAY_ON()) return bad(res, "Online payment is not set up", 404);
+    if (REQUIRE_LOGIN && !req.user) return bad(res, "Please log in to place an order", 401);
+    const { order, error, code } = readOrder(req);
+    if (error) return bad(res, error, code);
+    if (order.total < 1) return bad(res, "Nothing to pay for this order");
+    let rzId;
+    try {
+      rzId = await pay.razorpayCreateOrder(order.total);
+    } catch (e) {
+      console.error(e.message);
+      return bad(res, "Could not start the payment. Please try again or choose cash.", 502);
+    }
+    db.prepare("INSERT INTO checkouts (rz_order_id, payload) VALUES (?, ?)").run(rzId, JSON.stringify(order));
+    res.status(201).json({
+      key: process.env.RAZORPAY_KEY_ID.trim(),
+      orderId: rzId,
+      amount: order.total * 100,
+      name: getSettings().restaurant,
+      phone: order.phone,
+    });
+  } catch (e) { next(e); }
+});
+
+// turns a paid checkout into an order, exactly once (the browser and the webhook may both report it)
+function finalizeCheckout(rzOrderId, paymentId) {
+  return db.transaction(() => {
+    const c = db.prepare("SELECT * FROM checkouts WHERE rz_order_id = ?").get(rzOrderId);
+    if (!c) return null;
+    const o = JSON.parse(c.payload);
+    if (c.order_id) return { id: c.order_id, total: o.total, fresh: false };
+    const id = insertOrder(o, "upi", paymentId, true);
+    db.prepare("UPDATE checkouts SET order_id = ?, rz_payment_id = ? WHERE rz_order_id = ?").run(id, paymentId, rzOrderId);
+    return { id, total: o.total, fresh: true };
+  })();
+}
+
+app.post("/api/pay/verify", async (req, res, next) => {
+  try {
+    if (!pay.RAZORPAY_ON()) return bad(res, "Online payment is not set up", 404);
+    const rzOrder = str(req.body.razorpay_order_id, 60);
+    const rzPayment = str(req.body.razorpay_payment_id, 60);
+    if (!rzOrder || !rzPayment || !pay.checkPaymentSignature(rzOrder, rzPayment, str(req.body.razorpay_signature, 128))) {
+      return bad(res, "Payment could not be verified. Please show your payment at the counter.", 400);
+    }
+    const done = finalizeCheckout(rzOrder, rzPayment);
+    if (!done) return bad(res, "Order not found. Please show your payment at the counter.", 404);
+    const sent = done.fresh
+      ? await notifyOwner(done.id)
+      : db.prepare("SELECT wa_status FROM orders WHERE id = ?").get(done.id)?.wa_status !== "failed" && pay.WHATSAPP_API_ON();
+    res.json(orderReply(done.id, done.total, sent));
+  } catch (e) { next(e); }
+});
+
+// Razorpay calls this even if the customer closes the page right after paying
+app.post("/api/pay/webhook", (req, res) => {
+  if (!pay.checkWebhookSignature(req.rawBody, req.get("x-razorpay-signature") || "")) return bad(res, "Bad signature", 400);
+  if (req.body.event === "order.paid") {
+    const o = req.body.payload?.order?.entity, p = req.body.payload?.payment?.entity;
+    const done = o && p ? finalizeCheckout(o.id, p.id) : null;
+    if (done && done.fresh) notifyOwner(done.id).catch((e) => console.error(e));
+    if (!done) console.error("Paid online but no matching checkout: " + (o && o.id));
+  }
+  res.json({ ok: true });
 });
 
 app.get("/api/my-orders", requireAuth, (req, res) => {
   const rows = db
     .prepare(
-      "SELECT id, table_no, note, total, status, payment_method, created_at FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 30"
+      "SELECT id, table_no, note, total, status, payment_method, prepaid, created_at FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 30"
     )
     .all(req.user.id);
   res.json({ orders: ordersWithItems(rows) });
@@ -416,7 +524,7 @@ app.get("/api/admin/orders", requireAdmin, (req, res) => {
   const order = view === "closed" ? "id DESC LIMIT 100" : "id ASC";
   const rows = db
     .prepare(
-      `SELECT id, table_no, customer, phone, note, total, status, payment_method, payment_ref, created_at, updated_at FROM orders WHERE ${where} ORDER BY ${order}`
+      `SELECT id, table_no, customer, phone, note, total, status, payment_method, payment_ref, prepaid, wa_status, created_at, updated_at FROM orders WHERE ${where} ORDER BY ${order}`
     )
     .all();
   const counts = db.prepare("SELECT status, COUNT(*) AS n FROM orders GROUP BY status").all();
@@ -438,15 +546,15 @@ app.get("/api/admin/payments", requireAdmin, (req, res) => {
   const m = ["upi", "cash"].includes(req.query.method) ? req.query.method : "";
   const rows = db
     .prepare(
-      `SELECT id, table_no, customer, phone, total, status, payment_method, payment_ref, created_at FROM orders
+      `SELECT id, table_no, customer, phone, total, status, payment_method, payment_ref, prepaid, created_at FROM orders
        WHERE status != 'cancelled' ${m ? "AND payment_method = ?" : ""} ORDER BY id DESC LIMIT 200`
     )
     .all(...(m ? [m] : []));
   const summary = db
     .prepare(
       `SELECT payment_method AS method, COUNT(*) AS n,
-        COALESCE(SUM(CASE WHEN status = 'paid' THEN total END), 0) AS received,
-        COALESCE(SUM(CASE WHEN status != 'paid' THEN total END), 0) AS pending
+        COALESCE(SUM(CASE WHEN status = 'paid' OR prepaid = 1 THEN total END), 0) AS received,
+        COALESCE(SUM(CASE WHEN status != 'paid' AND prepaid = 0 THEN total END), 0) AS pending
        FROM orders WHERE status != 'cancelled' GROUP BY payment_method`
     )
     .all();
@@ -461,7 +569,7 @@ app.get("/api/admin/stats", requireAdmin, (_req, res) => {
   const today = one(`SELECT date('now', '+${TZ_MIN} minutes') AS d`).d;
   const days = db
     .prepare(
-      `SELECT ${localDay} AS d, COUNT(*) AS n, COALESCE(SUM(CASE WHEN status = 'paid' THEN total END), 0) AS s
+      `SELECT ${localDay} AS d, COUNT(*) AS n, COALESCE(SUM(CASE WHEN status = 'paid' OR prepaid = 1 THEN total END), 0) AS s
        FROM orders WHERE status != 'cancelled' AND created_at >= datetime('now', '-9 days') GROUP BY d`
     )
     .all();
@@ -471,19 +579,19 @@ app.get("/api/admin/stats", requireAdmin, (_req, res) => {
     const row = days.find((x) => x.d === d);
     last7.push({ date: d, orders: row ? row.n : 0, sales: row ? row.s : 0 });
   }
-  const pending = one("SELECT COUNT(*) AS n, COALESCE(SUM(total), 0) AS s FROM orders WHERE status IN ('new','preparing','served')");
-  const paid = one("SELECT COUNT(*) AS n, COALESCE(SUM(total), 0) AS s FROM orders WHERE status = 'paid'");
+  const pending = one("SELECT COUNT(*) AS n, COALESCE(SUM(total), 0) AS s FROM orders WHERE status IN ('new','preparing','served') AND prepaid = 0");
+  const paid = one("SELECT COUNT(*) AS n, COALESCE(SUM(total), 0) AS s FROM orders WHERE (status = 'paid' OR (prepaid = 1 AND status != 'cancelled'))");
   res.set("Cache-Control", "no-store");
   res.json({
     today_orders: one(`SELECT COUNT(*) AS n FROM orders WHERE status != 'cancelled' AND ${localDay} = ?`, today).n,
-    today_sales: one(`SELECT COALESCE(SUM(total), 0) AS s FROM orders WHERE status = 'paid' AND ${localDay} = ?`, today).s,
+    today_sales: one(`SELECT COALESCE(SUM(total), 0) AS s FROM orders WHERE (status = 'paid' OR (prepaid = 1 AND status != 'cancelled')) AND ${localDay} = ?`, today).s,
     pending_orders: pending.n,
     pending_amount: pending.s,
     paid_orders: paid.n,
     all_time_sales: paid.s,
     customers: one("SELECT COUNT(*) AS n FROM users WHERE role = 'customer'").n,
     menu_items: one("SELECT COUNT(*) AS n FROM items").n,
-    by_method: db.prepare("SELECT payment_method AS method, COUNT(*) AS orders, COALESCE(SUM(total), 0) AS amount FROM orders WHERE status = 'paid' GROUP BY payment_method").all(),
+    by_method: db.prepare("SELECT payment_method AS method, COUNT(*) AS orders, COALESCE(SUM(total), 0) AS amount FROM orders WHERE (status = 'paid' OR (prepaid = 1 AND status != 'cancelled')) GROUP BY payment_method").all(),
     top_items: db
       .prepare(
         `SELECT oi.name, SUM(oi.qty) AS qty, SUM(oi.qty * oi.price) AS amount FROM order_items oi

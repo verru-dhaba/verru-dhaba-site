@@ -261,7 +261,10 @@ window.__makeLocal = function () {
 
 (function () {
   var realFetch = window.fetch.bind(window), local = null, mode = null;
-  var probe = realFetch("/api/config", { credentials: "same-origin" })
+  // demo mode is only for trying the files on your own computer; a public site always uses the server
+  var h = location.hostname;
+  var canDemo = location.protocol === "file:" || h === "localhost" || h === "127.0.0.1" || /^(192\.168|10)\./.test(h);
+  var probe = !canDemo ? Promise.resolve().then(function () { mode = "server"; }) : realFetch("/api/config", { credentials: "same-origin" })
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (j) { mode = j && typeof j === "object" && "restaurant" in j ? "server" : "local"; })
     .catch(function () { mode = "local"; });

@@ -25,3 +25,23 @@ services:
         generateValue: true
       - key: ADMIN_PASSWORD
         sync: false          # Render asks you to type this when you create the service
+      # OTP SMS, online payment and WhatsApp alerts (see SETUP.md). For a service that already
+      # exists, add these by hand under Environment in the Render dashboard.
+      - key: SMS_PROVIDER
+        sync: false
+      - key: MSG91_AUTHKEY
+        sync: false
+      - key: MSG91_TEMPLATE_ID
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      - key: WHATSAPP_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_ID
+        sync: false
+      - key: WHATSAPP_TEMPLATE
+        sync: false

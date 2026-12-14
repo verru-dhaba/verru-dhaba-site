@@ -116,6 +116,19 @@ if (!orderCols.includes("payment_method")) db.exec("ALTER TABLE orders ADD COLUM
 if (!orderCols.includes("phone")) db.exec("ALTER TABLE orders ADD COLUMN phone TEXT NOT NULL DEFAULT ''");
 if (!orderCols.includes("payment_ref")) db.exec("ALTER TABLE orders ADD COLUMN payment_ref TEXT NOT NULL DEFAULT ''");
 
+if (!orderCols.includes("prepaid")) db.exec("ALTER TABLE orders ADD COLUMN prepaid INTEGER NOT NULL DEFAULT 0");
+if (!orderCols.includes("wa_status")) db.exec("ALTER TABLE orders ADD COLUMN wa_status TEXT NOT NULL DEFAULT ''");
+
+// online payments waiting to be confirmed; they become real orders only after the money is verified
+db.exec(`
+CREATE TABLE IF NOT EXISTS checkouts (
+  rz_order_id   TEXT PRIMARY KEY,
+  rz_payment_id TEXT NOT NULL DEFAULT '',
+  payload       TEXT NOT NULL,
+  order_id      INTEGER,
+  created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+)`);
+
 // ---------- first run: seed menu ----------
 const SEED = [
   ["Starters", "🔥", [
