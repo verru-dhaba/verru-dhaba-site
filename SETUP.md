@@ -3,8 +3,20 @@
 Each part switches on by itself once its values are added in **Render > your service > Environment**.
 Until then the site keeps working the way it does today.
 
-**Before taking real money:** move the service to a paid Render plan and add a disk mounted at `/var/data`.
-On the free plan every restart erases orders, payment records, menu edits and dashboard settings.
+## 0. Database that keeps your data (free)
+Render's free plan erases the server's files every time it restarts, so the site keeps its data in a separate
+free Postgres database instead.
+1. Sign up at neon.tech and create a project. Choose a region close to your Render service
+   (for example Singapore for India).
+2. Open the project, click **Connect**, and copy the connection string. It starts with `postgresql://`.
+3. In Render > your service > Environment add `DATABASE_URL` and paste that string as the value.
+   Delete the `DATA_DIR` variable if it is still there.
+4. Save and deploy. The log shows `Database ready (postgres)`.
+
+The tables are created automatically. After the first deploy, re-enter your settings once; they are then kept
+through restarts and redeploys. The free database may pause when idle, so the first visit after a quiet
+spell can take a few extra seconds. Check Neon's current free limits, and download the CSV backups from
+Dashboard > Overview now and then.
 
 ## 1. OTP by SMS (MSG91)
 1. Create an account at msg91.com and complete DLT registration (required in India; it needs business documents).

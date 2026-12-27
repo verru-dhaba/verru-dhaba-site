@@ -2,7 +2,7 @@ services:
   - type: web
     name: verru-dhaba
     runtime: node
-    plan: free      # a persistent disk needs a paid plan; free plan loses data on restart
+    plan: free      # data is kept in the free Postgres database named by DATABASE_URL, not on this server
     buildCommand: npm install
     startCommand: npm start
     healthCheckPath: /api/config
@@ -25,6 +25,8 @@ services:
         sync: false          # Render asks you to type this when you create the service
       # OTP SMS, online payment and WhatsApp alerts (see SETUP.md). For a service that already
       # exists, add these by hand under Environment in the Render dashboard.
+      - key: DATABASE_URL     # connection string from neon.tech (see SETUP.md, step 0)
+        sync: false
       - key: SMS_PROVIDER
         sync: false
       - key: MSG91_AUTHKEY
